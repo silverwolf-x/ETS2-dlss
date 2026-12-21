@@ -201,6 +201,8 @@ int wmain(int argc, wchar_t** argv) {
       contract::kFirstPresent,
       contract::kNgxInit,
       contract::kOverlayDrawn,
+      // The default key, named as the footer shows it ("Num 0" once, from a scan code without its extended bit).
+      std::string(contract::kMenuKey) + " Insert (45)",
   };
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
   for (;;) {

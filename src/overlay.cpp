@@ -74,10 +74,23 @@ std::atomic<bool> g_holdInput{false};
 
 bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
+// MAPVK_VK_TO_VSC_EX hands the navigation keys their number-pad scan codes without the E0 prefix: Insert comes back as
+// 0x52, which GetKeyNameText calls "Num 0". Those keys get the extended bit here.
+bool IsExtended(int vk, UINT scan) {
+  switch (vk) {
+    case VK_PRIOR: case VK_NEXT: case VK_END: case VK_HOME:
+    case VK_LEFT: case VK_UP: case VK_RIGHT: case VK_DOWN:
+    case VK_INSERT: case VK_DELETE: case VK_NUMLOCK:
+      return true;
+    default:
+      return (scan & 0xFF00) != 0;
+  }
+}
+
 std::string KeyName(int vk) {
   const UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC_EX);
   LONG lParam = static_cast<LONG>((scan & 0xFF) << 16);
-  if ((scan & 0xFF00) != 0) lParam |= 1 << 24;  // extended key: "Insert", not "Num 0"
+  if (IsExtended(vk, scan)) lParam |= 1 << 24;
   wchar_t name[64]{};
   const int length = GetKeyNameTextW(lParam, name, static_cast<int>(std::size(name)));
   return length > 0 ? Utf8({name, static_cast<std::size_t>(length)}) : std::format("VK {}", vk);
@@ -135,8 +148,8 @@ bool Attach(IDXGISwapChain* swapChain) {
     g.menuKeyName = KeyName(g.settings.menuKey);
     wchar_t flag[2]{};
     g.openRequested = GetEnvironmentVariableW(contract::kOpenMenuEnv, flag, 2) == 1 && flag[0] == L'1';
-    spdlog::info("menu key {} ({}); settings: enabled {} mode {} preset {}", g.menuKeyName, g.settings.menuKey,
-                 g.settings.enabled, static_cast<int>(g.settings.mode), g.settings.preset);
+    spdlog::info("{} {} ({}); settings: enabled {} mode {} preset {}", contract::kMenuKey, g.menuKeyName,
+                 g.settings.menuKey, g.settings.enabled, static_cast<int>(g.settings.mode), g.settings.preset);
   }
   return true;
 }

@@ -14,5 +14,6 @@ inline constexpr char kHooked[] = "hooked";
 inline constexpr char kFirstPresent[] = "first present";
 inline constexpr char kNgxInit[] = "ngx init";
 inline constexpr char kOverlayDrawn[] = "overlay drawn";
+inline constexpr char kMenuKey[] = "menu key";  // followed by the key's name and virtual-key code
 
 }  // namespace ets2dlss::contract
