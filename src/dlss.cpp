@@ -103,6 +103,23 @@ Fingerprints GameShaders() {
   return shaders;
 }
 
+// Developer bisection (kDlssSkipEnv): the stages left out.
+struct Skip {
+  bool inputs = false;
+  bool ngx = false;
+  bool resolve = false;
+};
+
+Skip SkippedStages() {
+  wchar_t value[64]{};
+  const DWORD length = GetEnvironmentVariableW(contract::kDlssSkipEnv, value, static_cast<DWORD>(std::size(value)));
+  if (length == 0 || length >= std::size(value)) return {};
+  const Skip skip{std::wcsstr(value, L"inputs") != nullptr, std::wcsstr(value, L"ngx") != nullptr,
+                  std::wcsstr(value, L"resolve") != nullptr};
+  spdlog::warn("{}: leaving out inputs {}, ngx {}, resolve {}", contract::kDlssPipeline, skip.inputs, skip.ngx, skip.resolve);
+  return skip;
+}
+
 std::atomic<ID3D11PixelShader*> g_taaShader{nullptr};
 std::atomic<ID3D11PixelShader*> g_depthShader{nullptr};
 
@@ -115,7 +132,8 @@ struct Watched {
 std::array<Watched, 8> g_watched;
 std::array<ComPtr<ID3D11Buffer>, 8> g_watchedRefs;
 
-std::atomic<bool> g_enabled{false};  // off until the menu has loaded the settings
+std::atomic<bool> g_applied{false};  // Apply has run: the settings below are the ini's
+std::atomic<bool> g_enabled{false};
 std::atomic<int> g_preset{0};
 std::atomic<bool> g_invertJitter{false};
 
@@ -261,6 +279,8 @@ bool CreateTargets(ngx::Size size, DXGI_FORMAT colorFormat) {
 
 // The TAA pass, with the game's state as it set it up for its own shader.
 bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw, ID3D11PixelShader* taa) {
+  // The settings arrive with the first Present; a TAA pass drawn before that is the game's, with nothing to report.
+  if (!g_applied.load(std::memory_order_relaxed)) return false;
   if (!g_enabled.load(std::memory_order_relaxed)) {
     ngx::ReleaseFeature();
     return Fallback("已关闭，游戏自己的 TAA 在用");
@@ -310,30 +330,37 @@ bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw, ID3D11PixelS
 
   ComPtr<ID3D11Resource> color;
   colorView->GetResource(&color);
+  static const Skip skip = SkippedStages();
   const float sign = g_invertJitter.load(std::memory_order_relaxed) ? -1.0f : 1.0f;
   ComPtr<ID3DDeviceContextState> gameState;
   g.context->SwapDeviceContextState(g.state.Get(), &gameState);
-  g.context->CSSetConstantBuffers1(0, 1, constants.GetAddressOf(), &first, &count);
-  ID3D11ShaderResourceView* const viewZ = g_viewZ.Get();
-  context->CSSetShaderResources(0, 1, &viewZ);
-  ID3D11UnorderedAccessView* const targets[] = {g.depthView.Get(), g.motionView.Get()};
-  context->CSSetUnorderedAccessViews(0, 2, targets, nullptr);
-  context->CSSetShader(g.inputs.Get(), nullptr, 0);
-  context->Dispatch((size.width + kGroupSize - 1) / kGroupSize, (size.height + kGroupSize - 1) / kGroupSize, 1);
-  ID3D11UnorderedAccessView* const noTargets[2]{};
-  context->CSSetUnorderedAccessViews(0, 2, noTargets, nullptr);
-  const bool evaluated = ngx::Evaluate(context, {.color = color.Get(),
-                                                 .depth = g.depth.Get(),
-                                                 .motion = g.motion.Get(),
-                                                 .output = g.output.Get(),
-                                                 .size = size,
-                                                 .jitterX = sign * jitterX,
-                                                 .jitterY = sign * jitterY,
-                                                 .reset = g_resolvedFrame + 1 != g_frame,
-                                                 .preset = g_preset.load(std::memory_order_relaxed)});
+  if (!skip.inputs) {
+    g.context->CSSetConstantBuffers1(0, 1, constants.GetAddressOf(), &first, &count);
+    ID3D11ShaderResourceView* const viewZ = g_viewZ.Get();
+    context->CSSetShaderResources(0, 1, &viewZ);
+    ID3D11UnorderedAccessView* const targets[] = {g.depthView.Get(), g.motionView.Get()};
+    context->CSSetUnorderedAccessViews(0, 2, targets, nullptr);
+    context->CSSetShader(g.inputs.Get(), nullptr, 0);
+    context->Dispatch((size.width + kGroupSize - 1) / kGroupSize, (size.height + kGroupSize - 1) / kGroupSize, 1);
+    ID3D11UnorderedAccessView* const noTargets[2]{};
+    context->CSSetUnorderedAccessViews(0, 2, noTargets, nullptr);
+  }
+  const bool evaluated = skip.ngx || ngx::Evaluate(context, {.color = color.Get(),
+                                                             .depth = g.depth.Get(),
+                                                             .motion = g.motion.Get(),
+                                                             .output = g.output.Get(),
+                                                             .size = size,
+                                                             .jitterX = sign * jitterX,
+                                                             .jitterY = sign * jitterY,
+                                                             .reset = g_resolvedFrame + 1 != g_frame,
+                                                             .preset = g_preset.load(std::memory_order_relaxed)});
   context->ClearState();  // ours: no game resource stays referenced from it
   g.context->SwapDeviceContextState(gameState.Get(), nullptr);
   if (!evaluated) return Fallback("DLSS 运行失败，见日志");
+  if (skip.resolve) {
+    g_resolvedFrame = g_frame;
+    return false;
+  }
 
   ComPtr<ID3D11ShaderResourceView> slot;
   context->PSGetShaderResources(kOutputSlot, 1, &slot);
@@ -402,6 +429,7 @@ void Apply(const Settings& settings) {
   g_enabled.store(settings.enabled, std::memory_order_relaxed);
   g_preset.store(settings.preset, std::memory_order_relaxed);
   g_invertJitter.store(settings.invertJitter, std::memory_order_relaxed);
+  g_applied.store(true, std::memory_order_relaxed);
 }
 
 std::string StatusText() { return g_status; }

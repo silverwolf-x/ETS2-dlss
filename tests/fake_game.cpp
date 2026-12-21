@@ -98,22 +98,24 @@ void taa_main(Vertex v, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) 
 }
 )";
 
-// The TAA's targets and constants, laid out the way ETS2 1.62 lays them out (see src/dlss.cpp), camera standing still.
-constexpr UINT kTaaWidth = 640;
-constexpr UINT kTaaHeight = 360;
+// The TAA's constants, laid out the way ETS2 1.62 lays them out (see src/dlss.cpp), for a camera standing still.
 constexpr UINT kTaaFirstConstant = 16;  // bound at an offset into the buffer, as the game binds it
 constexpr UINT kTaaConstantCount = 16;  // offsets and counts go in steps of 16 constants
-constexpr float kTaaConstants[14][4] = {
-    {1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, -1, -0.2f}, {0, 0, -1, 0},  // view to previous clip, near plane at 0.2
-    {}, {}, {}, {},
-    {0.25f / 640.0f, -0.125f / 360.0f, 0.1f, 0.1f},  // a jitter of (0.25, -0.125) render pixels, in UV
-    {},
-    {1, 1, 1, 1},      // UV scale
-    {640, 360, 1, 1},  // render size
-    {},
-    {1, -1, -2, 2},  // view rays: with rows 0-3, each pixel reprojects onto itself, give or take the jitter
-};
-constexpr char kTaaConstantsText[] = ": render 640x360, jitter (0.2500, -0.1250) px";
+using TaaRows = std::array<std::array<float, 4>, 14>;
+TaaRows MakeTaaRows(UINT width, UINT height) {
+  const float w = static_cast<float>(width);
+  const float h = static_cast<float>(height);
+  return {{
+      {1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, -1, -0.2f}, {0, 0, -1, 0},  // view to previous clip, near plane at 0.2
+      {}, {}, {}, {},
+      {0.25f / w, -0.125f / h, 0.1f, 0.1f},  // a jitter of (0.25, -0.125) render pixels, in UV
+      {},
+      {1, 1, 1, 1},  // UV scale
+      {w, h, 1, 1},  // render size
+      {},
+      {1, -1, -2, 2},  // view rays: with rows 0-3, each pixel reprojects onto itself, give or take the jitter
+  }};
+}
 constexpr float kScene[4] = {0.1f, 0.2f, 0.3f, -10.0f};  // the TAA's colour, with view-space z in w
 
 int Fail(const char* what, HRESULT hr = S_OK) {
@@ -167,6 +169,10 @@ struct Game {
   Target scene;  // the TAA's colour input, view-space z in w
   Target history;
   Target output;
+  // WARP gets a small frame; a GPU gets the game's render size on the machine this was checked on.
+  UINT taaWidth = 640;
+  UINT taaHeight = 360;
+  TaaRows taaRows = MakeTaaRows(640, 360);
 
   HRESULT Frame() {
     ComPtr<ID3D11Texture2D> backBuffer;
@@ -197,11 +203,11 @@ struct Game {
   void DrawTaa() {
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(context->Map(taaConstants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
-    std::memcpy(static_cast<std::byte*>(mapped.pData) + std::size_t{kTaaFirstConstant} * 16, kTaaConstants,
-                sizeof(kTaaConstants));
+    std::memcpy(static_cast<std::byte*>(mapped.pData) + std::size_t{kTaaFirstConstant} * 16, taaRows.data(),
+                sizeof(taaRows));
     context->Unmap(taaConstants.Get(), 0);
     context->ClearRenderTargetView(scene.target.Get(), kScene);
-    const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(kTaaWidth), static_cast<float>(kTaaHeight), 0.0f, 1.0f};
+    const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(taaWidth), static_cast<float>(taaHeight), 0.0f, 1.0f};
     context->RSSetViewports(1, &viewport);
     context1->PSSetConstantBuffers1(0, 1, taaConstants.GetAddressOf(), &kTaaFirstConstant, &kTaaConstantCount);
     context->OMSetRenderTargets(1, history.target.GetAddressOf(), nullptr);
@@ -268,10 +274,10 @@ struct ShaderNames {
   std::string depth;
 };
 
-HRESULT CreateTarget(ID3D11Device* device, Target& out) {
+HRESULT CreateTarget(ID3D11Device* device, UINT width, UINT height, Target& out) {
   D3D11_TEXTURE2D_DESC desc{};
-  desc.Width = kTaaWidth;
-  desc.Height = kTaaHeight;
+  desc.Width = width;
+  desc.Height = height;
   desc.MipLevels = 1;
   desc.ArraySize = 1;
   desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -308,9 +314,9 @@ HRESULT CreatePipeline(Game& game, ShaderNames& names) {
   if (SUCCEEDED(hr)) hr = pixel(depthCode.Get(), game.depthShader);
   if (SUCCEEDED(hr)) hr = pixel(taaCode.Get(), game.taaShader);
   if (SUCCEEDED(hr)) hr = game.context.As(&game.context1);
-  if (SUCCEEDED(hr)) hr = CreateTarget(game.device.Get(), game.scene);
-  if (SUCCEEDED(hr)) hr = CreateTarget(game.device.Get(), game.history);
-  if (SUCCEEDED(hr)) hr = CreateTarget(game.device.Get(), game.output);
+  if (SUCCEEDED(hr)) hr = CreateTarget(game.device.Get(), game.taaWidth, game.taaHeight, game.scene);
+  if (SUCCEEDED(hr)) hr = CreateTarget(game.device.Get(), game.taaWidth, game.taaHeight, game.history);
+  if (SUCCEEDED(hr)) hr = CreateTarget(game.device.Get(), game.taaWidth, game.taaHeight, game.output);
   if (FAILED(hr)) return hr;
   D3D11_BUFFER_DESC desc{};
   desc.ByteWidth = sizeof(kConstants);
@@ -431,6 +437,11 @@ int wmain(int argc, wchar_t** argv) {
     if (!adapter) return Fail("no hardware adapter");
   }
   Game game;
+  if (hardware) {
+    game.taaWidth = 2560;
+    game.taaHeight = 2000;
+    game.taaRows = MakeTaaRows(game.taaWidth, game.taaHeight);
+  }
   // 11.1: the TAA's constants are bound at an offset, as ETS2 binds them.
   constexpr D3D_FEATURE_LEVEL kLevel = D3D_FEATURE_LEVEL_11_1;
   HRESULT hr = D3D11CreateDevice(adapter.Get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_WARP, nullptr, 0, &kLevel,
@@ -538,9 +549,10 @@ int wmain(int argc, wchar_t** argv) {
       // DLSS cannot run, and the game's TAA keeps the frame.
       std::string(contract::kTaaShader) + ": taa " + shaders.taa,
       std::string(contract::kTaaShader) + ": depth " + shaders.depth,
-      std::string(contract::kTaaConstants) + kTaaConstantsText,
+      std::format("{}: render {}x{}, jitter (0.2500, -0.1250) px", contract::kTaaConstants, game.taaWidth, game.taaHeight),
       std::string(contract::kDlssPipeline) + ": ready",
-      hardware ? std::string(contract::kDlssActive) + ": DLAA 640x360" : std::string(contract::kDlssFallback) + ": DLSS 不可用",
+      hardware ? std::format("{}: DLAA {}x{}", contract::kDlssActive, game.taaWidth, game.taaHeight)
+               : std::string(contract::kDlssFallback) + ": DLSS 不可用",
   };
   if (!WaitForLog(milestones, &game)) return 1;
 
@@ -553,6 +565,17 @@ int wmain(int argc, wchar_t** argv) {
     failures += Fail("ResizeBuffers with the menu open", hr);
   } else if (!MenuVisible(game, 800, 450)) {
     failures += Fail("menu not on the back buffer after ResizeBuffers");
+  }
+  // On a GPU, DLSS keeps running for a while: a GPU hang only shows once the driver has reset the device, two seconds
+  // or more later.
+  if (hardware) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    int frames = 0;
+    while (std::chrono::steady_clock::now() < end && SUCCEEDED(hr = game.Frame())) ++frames;
+    const HRESULT removed = game.device->GetDeviceRemovedReason();
+    std::printf("%d frames with DLSS on; last Present 0x%08lX, device removed reason 0x%08lX\n", frames,
+                static_cast<unsigned long>(hr), static_cast<unsigned long>(removed));
+    if (FAILED(hr) || FAILED(removed)) failures += Fail("the device was lost while DLSS ran", FAILED(removed) ? removed : hr);
   }
 
   std::printf("--- log ---\n%s\n", ReadLog().c_str());

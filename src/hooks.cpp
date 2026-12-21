@@ -229,12 +229,24 @@ void BeforeFrame(IDXGISwapChain* swapChain) {
   overlay::OnPresent(swapChain);
 }
 
+// After the frame: the capture, and once, why the device went away (DXGI_ERROR_DEVICE_HUNG is a GPU timeout).
+void AfterFrame(IDXGISwapChain* swapChain, HRESULT hr) {
+  capture::AfterPresent(swapChain);
+  if (hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET) return;
+  static std::atomic<bool> logged{false};
+  if (logged.exchange(true)) return;
+  ComPtr<ID3D11Device> device;
+  const HRESULT reason = SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&device))) ? device->GetDeviceRemovedReason() : hr;
+  spdlog::error("{}: Present 0x{:08X}, reason 0x{:08X}, dlss: {}", contract::kDeviceRemoved, static_cast<unsigned>(hr),
+                static_cast<unsigned>(reason), dlss::StatusText());
+}
+
 HRESULT STDMETHODCALLTYPE PresentDetour(IDXGISwapChain* self, UINT syncInterval, UINT flags) {
   const PresentScope scope;
   if (!IsFrame(scope, flags)) return g_present.original(self, syncInterval, flags);
   BeforeFrame(self);
   const HRESULT hr = g_present.original(self, syncInterval, flags);
-  capture::AfterPresent(self);
+  AfterFrame(self, hr);
   return hr;
 }
 
@@ -244,7 +256,7 @@ HRESULT STDMETHODCALLTYPE Present1Detour(IDXGISwapChain1* self, UINT syncInterva
   if (!IsFrame(scope, flags)) return g_present1.original(self, syncInterval, flags, parameters);
   BeforeFrame(self);
   const HRESULT hr = g_present1.original(self, syncInterval, flags, parameters);
-  capture::AfterPresent(self);
+  AfterFrame(self, hr);
   return hr;
 }
 
