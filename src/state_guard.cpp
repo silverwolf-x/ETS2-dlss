@@ -15,27 +15,28 @@ struct StageCalls {
   decltype(&ID3D11DeviceContext::PSSetSamplers) setSamplers;
   decltype(&ID3D11DeviceContext1::PSGetConstantBuffers1) getBuffers;
   decltype(&ID3D11DeviceContext1::PSSetConstantBuffers1) setBuffers;
+  decltype(&ID3D11DeviceContext::PSSetConstantBuffers) setPlainBuffers;
 };
 
 const std::array<StageCalls, 6> kStageCalls{{
     {&ID3D11DeviceContext::VSGetShaderResources, &ID3D11DeviceContext::VSSetShaderResources,
      &ID3D11DeviceContext::VSGetSamplers, &ID3D11DeviceContext::VSSetSamplers, &ID3D11DeviceContext1::VSGetConstantBuffers1,
-     &ID3D11DeviceContext1::VSSetConstantBuffers1},
+     &ID3D11DeviceContext1::VSSetConstantBuffers1, &ID3D11DeviceContext::VSSetConstantBuffers},
     {&ID3D11DeviceContext::HSGetShaderResources, &ID3D11DeviceContext::HSSetShaderResources,
      &ID3D11DeviceContext::HSGetSamplers, &ID3D11DeviceContext::HSSetSamplers, &ID3D11DeviceContext1::HSGetConstantBuffers1,
-     &ID3D11DeviceContext1::HSSetConstantBuffers1},
+     &ID3D11DeviceContext1::HSSetConstantBuffers1, &ID3D11DeviceContext::HSSetConstantBuffers},
     {&ID3D11DeviceContext::DSGetShaderResources, &ID3D11DeviceContext::DSSetShaderResources,
      &ID3D11DeviceContext::DSGetSamplers, &ID3D11DeviceContext::DSSetSamplers, &ID3D11DeviceContext1::DSGetConstantBuffers1,
-     &ID3D11DeviceContext1::DSSetConstantBuffers1},
+     &ID3D11DeviceContext1::DSSetConstantBuffers1, &ID3D11DeviceContext::DSSetConstantBuffers},
     {&ID3D11DeviceContext::GSGetShaderResources, &ID3D11DeviceContext::GSSetShaderResources,
      &ID3D11DeviceContext::GSGetSamplers, &ID3D11DeviceContext::GSSetSamplers, &ID3D11DeviceContext1::GSGetConstantBuffers1,
-     &ID3D11DeviceContext1::GSSetConstantBuffers1},
+     &ID3D11DeviceContext1::GSSetConstantBuffers1, &ID3D11DeviceContext::GSSetConstantBuffers},
     {&ID3D11DeviceContext::PSGetShaderResources, &ID3D11DeviceContext::PSSetShaderResources,
      &ID3D11DeviceContext::PSGetSamplers, &ID3D11DeviceContext::PSSetSamplers, &ID3D11DeviceContext1::PSGetConstantBuffers1,
-     &ID3D11DeviceContext1::PSSetConstantBuffers1},
+     &ID3D11DeviceContext1::PSSetConstantBuffers1, &ID3D11DeviceContext::PSSetConstantBuffers},
     {&ID3D11DeviceContext::CSGetShaderResources, &ID3D11DeviceContext::CSSetShaderResources,
      &ID3D11DeviceContext::CSGetSamplers, &ID3D11DeviceContext::CSSetSamplers, &ID3D11DeviceContext1::CSGetConstantBuffers1,
-     &ID3D11DeviceContext1::CSSetConstantBuffers1},
+     &ID3D11DeviceContext1::CSSetConstantBuffers1, &ID3D11DeviceContext::CSSetConstantBuffers},
 }};
 
 // UAV initial counts that leave append/consume counters as they are.
@@ -125,13 +126,29 @@ void StateGuard::Restore() {
   context_->OMSetRenderTargetsAndUnorderedAccessViews(targetCount, targets.data(), depthTarget_.Get(), targetCount,
                                                       kUavs - targetCount, uavs.data() + targetCount, kKeepCounts.data());
 
+  const std::array<ID3D11Buffer*, kBuffers> noBuffers{};
   for (std::size_t i = 0; i < kStages; ++i) {
     const StageCalls& calls = kStageCalls[i];
     const Stage& stage = stages_[i];
     (context_->*calls.setViews)(0, kViews, Raw(stage.views).data());
     (context_->*calls.setSamplers)(0, kSamplers, Raw(stage.samplers).data());
-    (context_->*calls.setBuffers)(0, kBuffers, Raw(stage.buffers).data(), stage.firstConstants.data(),
-                                  stage.constantCounts.data());
+    // Slot by slot: one invalid offset or count makes Set*ConstantBuffers1 drop the whole call, and a buffer the game
+    // bound without offsets reads back with an unspecified count. Those go back through the plain call.
+    (context_->*calls.setPlainBuffers)(0, kBuffers, noBuffers.data());
+    for (UINT slot = 0; slot < kBuffers; ++slot) {
+      ID3D11Buffer* const buffer = stage.buffers[slot].Get();
+      if (buffer == nullptr) continue;
+      D3D11_BUFFER_DESC desc{};
+      buffer->GetDesc(&desc);
+      const UINT constants = desc.ByteWidth / 16;
+      const UINT first = stage.firstConstants[slot];
+      const UINT count = stage.constantCounts[slot];
+      if (first % 16 == 0 && count >= 16 && count % 16 == 0 && count <= constants && first <= constants - count) {
+        (context_->*calls.setBuffers)(slot, 1, &buffer, &first, &count);
+      } else {
+        (context_->*calls.setPlainBuffers)(slot, 1, &buffer);
+      }
+    }
   }
   context_->VSSetShader(vertexShader_.Get(), nullptr, 0);
   context_->HSSetShader(hullShader_.Get(), nullptr, 0);
