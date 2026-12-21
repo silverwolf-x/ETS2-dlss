@@ -18,6 +18,7 @@ struct Settings {
   int preset = 0;
   int menuKey = 0x2D;  // VK_INSERT: unbound in ETS2's default controls, unlike Home and End
   bool dumpShaders = false;  // save the game's shader bytecode for frame captures; read once, at load
+  bool invertJitter = false;  // hand DLSS the jitter negated: a check that the sign is right
 };
 
 // DataDir()/ets2dlss.ini, section [ets2dlss]. Missing file: written with the defaults. Out-of-range values: defaults.

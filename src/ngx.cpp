@@ -28,6 +28,12 @@ constexpr char kEngineVersion[] = "0.1";
 Status g_status;
 // Kept for NGX_DLSS_GET_OPTIMAL_SETTINGS, which needs the capability parameters rather than allocated ones.
 NVSDK_NGX_Parameter* g_caps = nullptr;
+// Allocated once, for every create and evaluate.
+NVSDK_NGX_Parameter* g_parameters = nullptr;
+NVSDK_NGX_Handle* g_feature = nullptr;
+Size g_featureSize;
+int g_featurePreset = 0;
+NVSDK_NGX_Result g_lastError = NVSDK_NGX_Result_Success;
 
 void NVSDK_CONV OnNgxLog(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {
   std::string_view text(message != nullptr ? message : "");
@@ -82,6 +88,44 @@ NVSDK_NGX_PerfQuality_Value ToPerfQuality(DlssMode mode) {
     case DlssMode::Count: break;
   }
   return NVSDK_NGX_PerfQuality_Value_DLAA;
+}
+
+void LogError(const char* what, NVSDK_NGX_Result result) {
+  if (result == g_lastError) return;
+  g_lastError = result;
+  spdlog::warn("dlss {}: {}", what, ResultText(result));
+}
+
+bool CreateFeature(ID3D11DeviceContext* context, Size size, int preset) {
+  if (g_feature != nullptr && size == g_featureSize && preset == g_featurePreset) return true;
+  ReleaseFeature();
+  NVSDK_NGX_Result result = NVSDK_NGX_Result_Success;
+  if (g_parameters == nullptr) result = NVSDK_NGX_D3D11_AllocateParameters(&g_parameters);
+  if (NVSDK_NGX_FAILED(result)) {
+    LogError("parameters", result);
+    return false;
+  }
+  NVSDK_NGX_Parameter_SetUI(g_parameters, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, static_cast<unsigned>(preset));
+  NVSDK_NGX_DLSS_Create_Params create{};
+  create.Feature.InWidth = size.width;
+  create.Feature.InHeight = size.height;
+  create.Feature.InTargetWidth = size.width;
+  create.Feature.InTargetHeight = size.height;
+  create.Feature.InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_DLAA;
+  // The TAA runs before tonemapping, with no exposure of its own to hand over; depth comes reversed, motion at render
+  // size.
+  create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure |
+                                NVSDK_NGX_DLSS_Feature_Flags_DepthInverted | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+  result = NGX_D3D11_CREATE_DLSS_EXT(context, &g_feature, g_parameters, &create);
+  if (NVSDK_NGX_FAILED(result)) {
+    g_feature = nullptr;
+    LogError("create", result);
+    return false;
+  }
+  g_featureSize = size;
+  g_featurePreset = preset;
+  spdlog::info("dlss feature: DLAA {}x{}, preset {}", size.width, size.height, preset);
+  return true;
 }
 
 }  // namespace
@@ -153,6 +197,34 @@ Size OptimalRenderSize(Size output, DlssMode mode) {
   lastMode = mode;
   lastRender = NVSDK_NGX_FAILED(result) ? Size{} : Size{width, height};
   return lastRender;
+}
+
+bool Evaluate(ID3D11DeviceContext* context, const Frame& frame) {
+  if (!g_status.available || !CreateFeature(context, frame.size, frame.preset)) return false;
+  NVSDK_NGX_D3D11_DLSS_Eval_Params eval{};
+  eval.Feature.pInColor = frame.color;
+  eval.Feature.pInOutput = frame.output;
+  eval.pInDepth = frame.depth;
+  eval.pInMotionVectors = frame.motion;
+  eval.InJitterOffsetX = frame.jitterX;
+  eval.InJitterOffsetY = frame.jitterY;
+  eval.InRenderSubrectDimensions = {frame.size.width, frame.size.height};
+  eval.InReset = frame.reset ? 1 : 0;
+  // Motion comes in UV; DLSS measures it in render pixels.
+  eval.InMVScaleX = static_cast<float>(frame.size.width);
+  eval.InMVScaleY = static_cast<float>(frame.size.height);
+  const NVSDK_NGX_Result result = NGX_D3D11_EVALUATE_DLSS_EXT(context, g_feature, g_parameters, &eval);
+  if (NVSDK_NGX_FAILED(result)) {
+    LogError("evaluate", result);
+    return false;
+  }
+  return true;
+}
+
+void ReleaseFeature() {
+  if (g_feature == nullptr) return;
+  NVSDK_NGX_D3D11_ReleaseFeature(g_feature);
+  g_feature = nullptr;
 }
 
 }  // namespace ets2dlss::ngx

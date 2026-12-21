@@ -5,6 +5,8 @@
 #include "settings.h"
 
 struct ID3D11Device;
+struct ID3D11DeviceContext;
+struct ID3D11Resource;
 
 namespace ets2dlss::ngx {
 
@@ -28,5 +30,22 @@ struct Size {
 };
 // NGX's render size for this output size and mode; {0, 0} while DLSS is unavailable.
 Size OptimalRenderSize(Size output, DlssMode mode);
+
+struct Frame {
+  ID3D11Resource* color = nullptr;   // HDR, jittered
+  ID3D11Resource* depth = nullptr;   // reversed: 1 at the near plane
+  ID3D11Resource* motion = nullptr;  // previous minus current un-jittered UV
+  ID3D11Resource* output = nullptr;
+  Size size;
+  float jitterX = 0.0f;  // render pixels
+  float jitterY = 0.0f;
+  bool reset = false;
+  int preset = 0;  // NVSDK_NGX_DLSS_Hint_Render_Preset
+};
+// Render thread, in whatever context state the caller has set up: DLAA at frame.size. The feature is created on first
+// use and again when the size or the preset changes. False when DLSS could not run; each new error is logged once.
+bool Evaluate(ID3D11DeviceContext* context, const Frame& frame);
+// Render thread: frees the feature (DLSS switched off, or a new device).
+void ReleaseFeature();
 
 }  // namespace ets2dlss::ngx

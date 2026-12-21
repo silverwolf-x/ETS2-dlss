@@ -43,6 +43,7 @@ Settings LoadSettings() {
   const int key = ReadInt(path, L"MenuKey", defaults.menuKey);
   settings.menuKey = key > 0 && key < 256 ? key : defaults.menuKey;
   settings.dumpShaders = ReadInt(path, contract::kDumpShadersKey, defaults.dumpShaders ? 1 : 0) != 0;
+  settings.invertJitter = ReadInt(path, L"InvertJitter", defaults.invertJitter ? 1 : 0) != 0;
   return settings;
 }
 
@@ -53,6 +54,7 @@ void SaveSettings(const Settings& settings) {
   WriteInt(path, L"Preset", settings.preset);
   WriteInt(path, L"MenuKey", settings.menuKey);
   WriteInt(path, contract::kDumpShadersKey, settings.dumpShaders ? 1 : 0);
+  WriteInt(path, L"InvertJitter", settings.invertJitter ? 1 : 0);
 }
 
 }  // namespace ets2dlss

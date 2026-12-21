@@ -22,6 +22,7 @@ const unsigned kSlotD3DDeviceCreateVertexShader = SLOT(ID3D11DeviceVtbl, CreateV
 const unsigned kSlotD3DDeviceCreatePixelShader = SLOT(ID3D11DeviceVtbl, CreatePixelShader);
 const unsigned kSlotD3DDeviceCreateComputeShader = SLOT(ID3D11DeviceVtbl, CreateComputeShader);
 const unsigned kSlotD3DContextDraw = SLOT(ID3D11DeviceContextVtbl, Draw);
+const unsigned kSlotD3DContextMap = SLOT(ID3D11DeviceContextVtbl, Map);
 const unsigned kSlotD3DContextDrawIndexed = SLOT(ID3D11DeviceContextVtbl, DrawIndexed);
 const unsigned kSlotD3DContextDrawInstanced = SLOT(ID3D11DeviceContextVtbl, DrawInstanced);
 const unsigned kSlotD3DContextDrawIndexedInstanced = SLOT(ID3D11DeviceContextVtbl, DrawIndexedInstanced);

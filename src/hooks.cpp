@@ -18,6 +18,7 @@
 
 #include "capture.h"
 #include "contract.h"
+#include "dlss.h"
 #include "ngx.h"
 #include "overlay.h"
 #include "runtime.h"
@@ -40,6 +41,8 @@ using CreateDeviceFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, REFGUID, IUnknown*
 template <class Shader>
 using CreateShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, Shader**);
 using DrawFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
+using MapFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT,
+                                          D3D11_MAPPED_SUBRESOURCE*);
 using DrawIndexedFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
 using DrawInstancedFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, UINT);
 using DrawIndexedInstancedFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, INT, UINT);
@@ -75,6 +78,7 @@ Hooked<CreateShaderFn<ID3D11VertexShader>> g_createVertexShader;
 Hooked<CreateShaderFn<ID3D11PixelShader>> g_createPixelShader;
 Hooked<CreateShaderFn<ID3D11ComputeShader>> g_createComputeShader;
 Hooked<DrawFn> g_draw;
+Hooked<MapFn> g_map;
 Hooked<DrawIndexedFn> g_drawIndexed;
 Hooked<DrawInstancedFn> g_drawInstanced;
 Hooked<DrawIndexedInstancedFn> g_drawIndexedInstanced;
@@ -219,6 +223,7 @@ void FirstPresent(IDXGISwapChain* swapChain) {
 bool IsFrame(const PresentScope& scope, UINT flags) { return scope.outermost() && (flags & DXGI_PRESENT_TEST) == 0; }
 
 void BeforeFrame(IDXGISwapChain* swapChain) {
+  dlss::OnPresent();
   capture::BeforePresent();
   std::call_once(g_firstPresent, FirstPresent, swapChain);
   overlay::OnPresent(swapChain);
@@ -249,11 +254,13 @@ HRESULT STDMETHODCALLTYPE CreateShaderDetour(ID3D11Device* self, const void* byt
   const HRESULT hr = slot.original(self, bytecode, length, linkage, shader);
   if (SUCCEEDED(hr) && bytecode != nullptr && shader != nullptr && *shader != nullptr) {
     capture::OnShaderCreated(stage, bytecode, length, *shader);
+    if constexpr (stage == capture::Stage::Pixel) dlss::OnPixelShader(bytecode, length, *shader);
   }
   return hr;
 }
 
-// The draw hooks only look at the capture flag; the frame's work goes through untouched.
+// The draw hooks look at the capture flag, and Draw lets DLSS take the TAA pass; the rest of the frame goes through
+// untouched.
 constexpr UINT kFullscreenVertices = 6;  // a full-screen triangle, or a quad as a strip or a list
 constexpr char kDrawInstancedIndirect[] = "DrawInstancedIndirect";
 constexpr char kDrawIndexedInstancedIndirect[] = "DrawIndexedInstancedIndirect";
@@ -264,7 +271,15 @@ void STDMETHODCALLTYPE DrawDetour(ID3D11DeviceContext* self, UINT vertices, UINT
     capture::Record(self, {.name = "Draw", .kind = capture::Kind::Draw, .args = {vertices, start}, .argc = 2,
                            .fullscreen = vertices <= kFullscreenVertices});
   }
+  if (dlss::Draw(self, vertices, start, g_draw.original)) return;
   g_draw.original(self, vertices, start);
+}
+
+HRESULT STDMETHODCALLTYPE MapDetour(ID3D11DeviceContext* self, ID3D11Resource* resource, UINT subresource, D3D11_MAP type,
+                                    UINT flags, D3D11_MAPPED_SUBRESOURCE* mapped) {
+  const HRESULT hr = g_map.original(self, resource, subresource, type, flags, mapped);
+  if (SUCCEEDED(hr) && mapped != nullptr) dlss::OnMap(self, resource, mapped->pData);
+  return hr;
 }
 
 void STDMETHODCALLTYPE DrawIndexedDetour(ID3D11DeviceContext* self, UINT indices, UINT start, INT base) {
@@ -452,6 +467,7 @@ void HookDevice(ID3D11Device* device) {
   device->GetImmediateContext(&context);
   void* const immediate = context.Get();
   Hook(g_draw, VtableEntry(immediate, kSlotD3DContextDraw), &DrawDetour, "ID3D11DeviceContext::Draw");
+  Hook(g_map, VtableEntry(immediate, kSlotD3DContextMap), &MapDetour, "ID3D11DeviceContext::Map");
   Hook(g_drawIndexed, VtableEntry(immediate, kSlotD3DContextDrawIndexed), &DrawIndexedDetour,
        "ID3D11DeviceContext::DrawIndexed");
   Hook(g_drawInstanced, VtableEntry(immediate, kSlotD3DContextDrawInstanced), &DrawInstancedDetour,

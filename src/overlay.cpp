@@ -21,6 +21,7 @@
 
 #include "capture.h"
 #include "contract.h"
+#include "dlss.h"
 #include "ngx.h"
 #include "runtime.h"
 #include "settings.h"
@@ -154,6 +155,7 @@ bool Attach(IDXGISwapChain* swapChain) {
   if (!g.settingsLoaded) {
     g.settingsLoaded = true;
     g.settings = LoadSettings();
+    dlss::Apply(g.settings);
     g.menuKeyName = KeyName(g.settings.menuKey);
     wchar_t flag[2]{};
     g.openRequested = GetEnvironmentVariableW(contract::kOpenMenuEnv, flag, 2) == 1 && flag[0] == L'1';
@@ -288,7 +290,7 @@ void DrawMenu(const DXGI_SWAP_CHAIN_DESC& desc) {
       ImGui::Text("输出 %u×%u", output.width, output.height);
     }
     ImGui::Text("帧时间：%.2f ms（%.0f FPS）", g.frameMs, g.frameMs > 0.0 ? 1000.0 / g.frameMs : 0.0);
-    ImGui::TextDisabled("接管游戏 TAA：尚未接入。设置会先保存，接入后生效。");
+    ImGui::Text("接管游戏 TAA：%s", dlss::StatusText().c_str());
 
     ImGui::SeparatorText("设置");
     bool changed = ImGui::Checkbox("启用 DLSS", &g.settings.enabled);
@@ -297,6 +299,7 @@ void DrawMenu(const DXGI_SWAP_CHAIN_DESC& desc) {
       g.settings.mode = static_cast<DlssMode>(mode);
       changed = true;
     }
+    ImGui::TextDisabled("超分模式还没接入：DLSS 目前按游戏的渲染分辨率做 DLAA，渲染分辨率由游戏的缩放设置决定。");
     if (ImGui::BeginCombo("预设", PresetName(g.settings.preset))) {
       for (const Preset& preset : kPresets) {
         if (ImGui::Selectable(preset.name, preset.value == g.settings.preset)) {
@@ -314,6 +317,7 @@ void DrawMenu(const DXGI_SWAP_CHAIN_DESC& desc) {
 
     ImGui::SeparatorText("开发者");
     if (ImGui::Checkbox("导出着色器字节码（下次启动生效）", &g.settings.dumpShaders)) changed = true;
+    if (ImGui::Checkbox("反转抖动方向（画面发糊、细线闪烁时对比用）", &g.settings.invertJitter)) changed = true;
     if (ImGui::Button("抓取下一帧")) capture::Request();
     if (!capture::LastFile().empty()) {
       ImGui::SameLine();
@@ -323,7 +327,10 @@ void DrawMenu(const DXGI_SWAP_CHAIN_DESC& desc) {
     ImGui::Separator();
     ImGui::TextDisabled("%s 开关菜单 · 方向键移动 · 空格确认 · 改动立即保存", g.menuKeyName.c_str());
     ImGui::PopTextWrapPos();
-    if (changed) SaveSettings(g.settings);
+    if (changed) {
+      SaveSettings(g.settings);
+      dlss::Apply(g.settings);
+    }
   }
   ImGui::End();
 }

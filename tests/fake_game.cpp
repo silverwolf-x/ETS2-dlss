@@ -5,12 +5,15 @@
 // Like ETS2, it takes DirectInput8Create from the proxy by name. Like an overlay, it points DirectInput's device methods
 // elsewhere while the proxy hooks the game's keyboard, then puts them back: the proxy's hooks must still see the reads,
 // and window messages must be held back too.
-//   fake_game.exe        WARP device (CI)
-//   fake_game.exe --hw   high-performance GPU; with nvngx_dlss.dll next to it, the log should show DLSS-SR available=1
+// Every frame also runs a small copy of ETS2's TAA offscreen: a depth packer reading view-space z from t12.w, then the
+// resolve, its 14 constant rows written into a dynamic buffer and bound at an offset. The proxy must find both passes,
+// read the render size and jitter where the game mapped them, and hand the frame to DLSS, or leave it to the TAA.
+//   fake_game.exe        WARP device (CI): no DLSS, so the game's TAA keeps every frame
+//   fake_game.exe --hw   high-performance GPU; with nvngx_dlss.dll next to it, DLSS must take the TAA's place
 #define DIRECTINPUT_VERSION 0x0800
 #include <windows.h>
 
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <dinput.h>
 #include <dxgi1_6.h>
@@ -73,14 +76,45 @@ void* SwapSlot(void* object, unsigned slot, void* function) {
 }
 
 // A full-screen triangle in the clear colour: the frame has a draw to capture, and the menu checks still find the clear
-// colour wherever the menu is not.
+// colour wherever the menu is not. depth_main and taa_main stand in for ETS2's depth packer and TAA resolve.
 constexpr char kShaderSource[] = R"(
-float4 vs_main(uint id : SV_VertexID) : SV_Position {
-  float2 uv = float2((id << 1) & 2, id & 2);
-  return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+struct Vertex { float4 position : SV_Position; float4 uv : TEXCOORD0; };
+Vertex vs_main(uint id : SV_VertexID) {
+  Vertex v;
+  v.uv = float4((id << 1) & 2, id & 2, 0, 0);
+  v.position = float4(v.uv.xy * float2(2, -2) + float2(-1, 1), 0, 1);
+  return v;
 }
 float4 ps_main() : SV_Target { return float4(0.1, 0.2, 0.3, 1); }
+
+cbuffer Taa : register(b0) { float4 c[14]; }
+Texture2D<float4> color : register(t1);
+Texture2D<float4> view : register(t12);
+SamplerState colorSampler : register(s1);
+float4 depth_main(Vertex v) : SV_Target { return view.Load(int3(v.position.xy, 0)).w; }
+void taa_main(Vertex v, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) {
+  o0 = color.SampleLevel(colorSampler, v.uv.xy + c[8].xy, 0);
+  o1 = o0;
+}
 )";
+
+// The TAA's targets and constants, laid out the way ETS2 1.62 lays them out (see src/dlss.cpp), camera standing still.
+constexpr UINT kTaaWidth = 640;
+constexpr UINT kTaaHeight = 360;
+constexpr UINT kTaaFirstConstant = 16;  // bound at an offset into the buffer, as the game binds it
+constexpr UINT kTaaConstantCount = 16;  // offsets and counts go in steps of 16 constants
+constexpr float kTaaConstants[14][4] = {
+    {1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, -1, -0.2f}, {0, 0, -1, 0},  // view to previous clip, near plane at 0.2
+    {}, {}, {}, {},
+    {0.25f / 640.0f, -0.125f / 360.0f, 0.1f, 0.1f},  // a jitter of (0.25, -0.125) render pixels, in UV
+    {},
+    {1, 1, 1, 1},      // UV scale
+    {640, 360, 1, 1},  // render size
+    {},
+    {1, -1, -2, 2},  // view rays: with rows 0-3, each pixel reprojects onto itself, give or take the jitter
+};
+constexpr char kTaaConstantsText[] = ": render 640x360, jitter (0.2500, -0.1250) px";
+constexpr float kScene[4] = {0.1f, 0.2f, 0.3f, -10.0f};  // the TAA's colour, with view-space z in w
 
 int Fail(const char* what, HRESULT hr = S_OK) {
   std::fprintf(stderr, "FAIL: %s (hr=0x%08lX)\n", what, static_cast<unsigned long>(hr));
@@ -113,6 +147,12 @@ ComPtr<IDXGIAdapter1> HighPerformanceAdapter() {
   return adapter;
 }
 
+// An offscreen texture the TAA reads or draws to.
+struct Target {
+  ComPtr<ID3D11RenderTargetView> target;
+  ComPtr<ID3D11ShaderResourceView> view;
+};
+
 struct Game {
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> context;
@@ -120,6 +160,13 @@ struct Game {
   ComPtr<ID3D11VertexShader> vertexShader;
   ComPtr<ID3D11PixelShader> pixelShader;
   ComPtr<ID3D11Buffer> constants;
+  ComPtr<ID3D11DeviceContext1> context1;  // binds the TAA's constants at an offset
+  ComPtr<ID3D11PixelShader> depthShader;
+  ComPtr<ID3D11PixelShader> taaShader;
+  ComPtr<ID3D11Buffer> taaConstants;
+  Target scene;  // the TAA's colour input, view-space z in w
+  Target history;
+  Target output;
 
   HRESULT Frame() {
     ComPtr<ID3D11Texture2D> backBuffer;
@@ -141,7 +188,34 @@ struct Game {
       context->Draw(3, 0);
       context->OMSetRenderTargets(0, nullptr, nullptr);
     }
+    if (taaShader) DrawTaa();
     return swapChain->Present(0, 0);
+  }
+
+  // The depth packer, then the TAA resolve. The constants are written into a dynamic buffer every frame, as the game
+  // writes its ring of them.
+  void DrawTaa() {
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(taaConstants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+    std::memcpy(static_cast<std::byte*>(mapped.pData) + std::size_t{kTaaFirstConstant} * 16, kTaaConstants,
+                sizeof(kTaaConstants));
+    context->Unmap(taaConstants.Get(), 0);
+    context->ClearRenderTargetView(scene.target.Get(), kScene);
+    const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(kTaaWidth), static_cast<float>(kTaaHeight), 0.0f, 1.0f};
+    context->RSSetViewports(1, &viewport);
+    context1->PSSetConstantBuffers1(0, 1, taaConstants.GetAddressOf(), &kTaaFirstConstant, &kTaaConstantCount);
+    context->OMSetRenderTargets(1, history.target.GetAddressOf(), nullptr);
+    context->PSSetShaderResources(12, 1, scene.view.GetAddressOf());
+    context->PSSetShader(depthShader.Get(), nullptr, 0);
+    context->Draw(3, 0);
+    ID3D11RenderTargetView* const targets[] = {output.target.Get(), history.target.Get()};
+    context->OMSetRenderTargets(2, targets, nullptr);
+    context->PSSetShaderResources(1, 1, scene.view.GetAddressOf());
+    context->PSSetShader(taaShader.Get(), nullptr, 0);
+    context->Draw(3, 0);
+    ID3D11ShaderResourceView* const unbound[13]{};
+    context->PSSetShaderResources(0, 13, unbound);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
   }
 
   // One pixel of the current back buffer. FLIP_SEQUENTIAL keeps what was presented two frames ago, menu included,
@@ -188,27 +262,66 @@ std::string Fingerprint(ID3DBlob* blob) {
   return std::format("{:016x}", hash);
 }
 
-HRESULT CreatePipeline(Game& game, std::string& pixelShaderName) {
+struct ShaderNames {
+  std::string pixel;
+  std::string taa;
+  std::string depth;
+};
+
+HRESULT CreateTarget(ID3D11Device* device, Target& out) {
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = kTaaWidth;
+  desc.Height = kTaaHeight;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  ComPtr<ID3D11Texture2D> texture;
+  HRESULT hr = device->CreateTexture2D(&desc, nullptr, &texture);
+  if (SUCCEEDED(hr)) hr = device->CreateRenderTargetView(texture.Get(), nullptr, &out.target);
+  if (SUCCEEDED(hr)) hr = device->CreateShaderResourceView(texture.Get(), nullptr, &out.view);
+  return hr;
+}
+
+HRESULT CreatePipeline(Game& game, ShaderNames& names) {
   ComPtr<ID3DBlob> vertexCode;
   ComPtr<ID3DBlob> pixelCode;
+  ComPtr<ID3DBlob> depthCode;
+  ComPtr<ID3DBlob> taaCode;
   HRESULT hr = Compile("vs_main", "vs_5_0", vertexCode);
   if (SUCCEEDED(hr)) hr = Compile("ps_main", "ps_5_0", pixelCode);
-  if (SUCCEEDED(hr)) {
-    hr = game.device->CreateVertexShader(vertexCode->GetBufferPointer(), vertexCode->GetBufferSize(), nullptr,
-                                         &game.vertexShader);
-  }
-  if (SUCCEEDED(hr)) {
-    hr = game.device->CreatePixelShader(pixelCode->GetBufferPointer(), pixelCode->GetBufferSize(), nullptr,
-                                        &game.pixelShader);
-  }
+  if (SUCCEEDED(hr)) hr = Compile("depth_main", "ps_5_0", depthCode);
+  if (SUCCEEDED(hr)) hr = Compile("taa_main", "ps_5_0", taaCode);
   if (FAILED(hr)) return hr;
-  pixelShaderName = Fingerprint(pixelCode.Get());
+  names = {Fingerprint(pixelCode.Get()), Fingerprint(taaCode.Get()), Fingerprint(depthCode.Get())};
+  // The proxy knows ETS2's TAA by fingerprint and reads this game's from the environment with the first pixel shader.
+  const std::string taaShaders = names.taa + "," + names.depth;
+  SetEnvironmentVariableW(contract::kTaaShadersEnv, std::wstring(taaShaders.begin(), taaShaders.end()).c_str());
+  const auto pixel = [&game](ID3DBlob* code, ComPtr<ID3D11PixelShader>& shader) {
+    return game.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader);
+  };
+  hr = game.device->CreateVertexShader(vertexCode->GetBufferPointer(), vertexCode->GetBufferSize(), nullptr,
+                                       &game.vertexShader);
+  if (SUCCEEDED(hr)) hr = pixel(pixelCode.Get(), game.pixelShader);
+  if (SUCCEEDED(hr)) hr = pixel(depthCode.Get(), game.depthShader);
+  if (SUCCEEDED(hr)) hr = pixel(taaCode.Get(), game.taaShader);
+  if (SUCCEEDED(hr)) hr = game.context.As(&game.context1);
+  if (SUCCEEDED(hr)) hr = CreateTarget(game.device.Get(), game.scene);
+  if (SUCCEEDED(hr)) hr = CreateTarget(game.device.Get(), game.history);
+  if (SUCCEEDED(hr)) hr = CreateTarget(game.device.Get(), game.output);
+  if (FAILED(hr)) return hr;
   D3D11_BUFFER_DESC desc{};
   desc.ByteWidth = sizeof(kConstants);
   desc.Usage = D3D11_USAGE_DEFAULT;
   desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
   const D3D11_SUBRESOURCE_DATA data{kConstants, 0, 0};
-  return game.device->CreateBuffer(&desc, &data, &game.constants);
+  if (FAILED(hr = game.device->CreateBuffer(&desc, &data, &game.constants))) return hr;
+  desc.ByteWidth = 4096;
+  desc.Usage = D3D11_USAGE_DYNAMIC;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+  return game.device->CreateBuffer(&desc, nullptr, &game.taaConstants);
 }
 
 // Polls the proxy's log until every marker is in it, presenting a frame each time round if given a game. On timeout,
@@ -318,8 +431,10 @@ int wmain(int argc, wchar_t** argv) {
     if (!adapter) return Fail("no hardware adapter");
   }
   Game game;
-  HRESULT hr = D3D11CreateDevice(adapter.Get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr,
-                                 0, D3D11_SDK_VERSION, &game.device, nullptr, &game.context);
+  // 11.1: the TAA's constants are bound at an offset, as ETS2 binds them.
+  constexpr D3D_FEATURE_LEVEL kLevel = D3D_FEATURE_LEVEL_11_1;
+  HRESULT hr = D3D11CreateDevice(adapter.Get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_WARP, nullptr, 0, &kLevel,
+                                 1, D3D11_SDK_VERSION, &game.device, nullptr, &game.context);
   if (FAILED(hr)) return Fail("D3D11CreateDevice", hr);
 
   ComPtr<IDXGIDevice> dxgiDevice;
@@ -409,8 +524,8 @@ int wmain(int argc, wchar_t** argv) {
   // The overlay puts DirectInput's methods back: from here on reads go straight to DirectInput's own code.
   SwapSlot(earlyKeyboard.Get(), kSlotDeviceGetDeviceState, reinterpret_cast<void*>(g_realGetDeviceState));
   SwapSlot(earlyKeyboard.Get(), kSlotDeviceGetDeviceData, reinterpret_cast<void*>(g_realGetDeviceData));
-  std::string pixelShader;
-  if (FAILED(hr = CreatePipeline(game, pixelShader))) return Fail("shaders and constants for the full-screen draw", hr);
+  ShaderNames shaders;
+  if (FAILED(hr = CreatePipeline(game, shaders))) return Fail("shaders, constants and targets for the frame", hr);
 
   const std::string milestones[] = {
       contract::kFirstPresent,
@@ -419,10 +534,17 @@ int wmain(int argc, wchar_t** argv) {
       // The default key, named as the footer shows it ("Num 0" once, from a scan code without its extended bit).
       std::string(contract::kMenuKey) + " Insert (45)",
       contract::kCaptureWritten,
+      // Both TAA passes found, the constants read where the game mapped them, and the frame handed to DLSS; on WARP
+      // DLSS cannot run, and the game's TAA keeps the frame.
+      std::string(contract::kTaaShader) + ": taa " + shaders.taa,
+      std::string(contract::kTaaShader) + ": depth " + shaders.depth,
+      std::string(contract::kTaaConstants) + kTaaConstantsText,
+      std::string(contract::kDlssPipeline) + ": ready",
+      hardware ? std::string(contract::kDlssActive) + ": DLAA 640x360" : std::string(contract::kDlssFallback) + ": DLSS 不可用",
   };
   if (!WaitForLog(milestones, &game)) return 1;
 
-  int failures = CheckCapture(pixelShader);
+  int failures = CheckCapture(shaders.pixel);
   failures += CheckInputHeldBack(window, keyboard.Get());
   if (!MenuVisible(game, 640, 360)) failures += Fail("menu not on the back buffer");
   // Like the game on a mode change: the proxy must hold no reference to the back buffer.

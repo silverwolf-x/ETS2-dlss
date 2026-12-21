@@ -15,6 +15,7 @@ extern const unsigned kSlotD3DDeviceCreateVertexShader;
 extern const unsigned kSlotD3DDeviceCreatePixelShader;
 extern const unsigned kSlotD3DDeviceCreateComputeShader;
 extern const unsigned kSlotD3DContextDraw;
+extern const unsigned kSlotD3DContextMap;
 extern const unsigned kSlotD3DContextDrawIndexed;
 extern const unsigned kSlotD3DContextDrawInstanced;
 extern const unsigned kSlotD3DContextDrawIndexedInstanced;

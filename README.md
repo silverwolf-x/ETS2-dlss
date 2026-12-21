@@ -3,8 +3,8 @@
 给 Euro Truck Simulator 2 / American Truck Simulator（DX11）注入 NVIDIA DLSS 超分辨率（DLSS-SR / DLAA）。
 只用 NVIDIA 官方 [DLSS SDK](https://github.com/NVIDIA/DLSS)，不含任何其他 mod 的代码或着色器。
 
-> **状态：P0 + 菜单 + 抓帧工具。** 能挂进游戏进程，拿到交换链和 D3D11 设备，初始化 NGX 并探测 DLSS，游戏内按 Insert
-> 打开设置菜单，能在游戏里抓一帧来分析渲染流程。还没有替换任何渲染（P2 接管游戏 TAA）。
+> **状态：P2 进行中。** 能挂进游戏进程，初始化 NGX，游戏内按 Insert 打开设置菜单、抓帧分析。
+> 用 DLAA 接管游戏 TAA 的代码已经接上，游戏内效果还在实测。
 
 ## 工作原理
 
@@ -22,11 +22,13 @@ dinput8.dll（本项目，放在游戏目录）
  │         IDXGISwapChain::Present / Present1
  │         ID3D11Device::Create{Vertex,Pixel,Compute}Shader（记下每个着色器的 DXBC 指纹）
  │         ID3D11DeviceContext 的 Draw* / Dispatch* / Copy* / ExecuteCommandList（只在抓帧时记录）
+ │         ID3D11DeviceContext::Map（只记 TAA 常量缓冲最后映射到的地址）
  │         所有 D3D11 设备、立即上下文、DXGI 交换链各自共用一份实现，
  │         所以游戏的对象不管早于还是晚于我们创建都能接管
  ├─ 线程：挂 user32 的 GetMessage/PeekMessage{W,A}
  ├─ 首次 Present：NGX 初始化（ProjectID + CUSTOM 引擎），记录 DLSS-SR 是否可用
- └─ 每次 Present：轮询菜单热键；菜单打开时用 Dear ImGui 画在后台缓冲上
+├─ 每次 Present：轮询菜单热键；菜单打开时用 Dear ImGui 画在后台缓冲上
+└─ TAA 那个 draw：DLSS（DLAA）替游戏画，输入对不上就照常交给游戏的 TAA，见下文
 ```
 
 ## 设计决定
@@ -70,6 +72,26 @@ dinput8.dll（本项目，放在游戏目录）
 
    所有依赖都不锁版本，每次构建都用最新的。实际版本见 CI 日志中 xmake 安装包的那几行。
 
+## 接管 TAA（P2）
+
+抓帧得出的 ETS2 1.62 抗锯齿链：SMAA → 深度打包（从 G-buffer 的 t12.w 读视图空间 z）→ **TAA resolve** → 后处理 →
+缩放到后台缓冲。DLSS 只替换 TAA resolve 这一个 draw：
+
+1. **认出 pass。** 游戏创建像素着色器时比对 DXBC 指纹（TAA `b5bb6baa6b3e199e`，深度打包 `bc2b24341f2a4a6c`）。
+   draw 钩子只在 3 个顶点、绑的正好是这两个着色器时才动手。
+2. **拿常量。** TAA 的 cb0 是游戏每帧 Map 写入的动态环形缓冲。挂 `Map` 记下最后映射的地址，
+   TAA draw 时按绑定偏移读第 8–13 行：抖动（UV）、渲染尺寸、视图射线。尺寸对不上或抖动超过 1 像素就不接管。
+3. **备输入。** 一个 8×8 计算着色器从视图空间 z 算反向深度，并按 TAA 自己的重投影公式算相机运动矢量
+   （不做膨胀，DLSS 自己会做）。
+4. **跑 DLSS。** 在 DLL 自己的 `ID3DDeviceContextState` 里调 NGX，再一次切回游戏的状态，不逐个保存、恢复绑定。
+5. **写回。** TAA 的输出纹理没有 UAV，所以换上一个小像素着色器，沿用游戏这次 draw 的目标、顶点和常量：
+   RT0 写 DLSS 的结果，RT1 写同一颜色加 TAA 的历史标志位。关掉 DLSS 时，游戏的 TAA 能直接接着用这份历史。
+
+任何一步对不上（尺寸、常量、DLSS 不可用），这一帧照常交给游戏自己的 TAA。原因写进日志（`dlss fallback: …`，
+每种只写一次），也显示在菜单「接管游戏 TAA」那一行。
+
+DLAA 的输入输出都是游戏的渲染分辨率（`config.cfg` 的 `r_scale_x` / `r_scale_y` 会改变它）。模式里的超分档位要等 P3。
+
 ## 游戏内菜单
 
 - **Insert** 开关菜单（ETS2 默认键位里 Insert 没有绑定；Home、End 已被占用）。
@@ -78,7 +100,8 @@ dinput8.dll（本项目，放在游戏目录）
   点到菜单外面，菜单会自己收回焦点，方向键照样能用。
 - 显示内容：显卡、DLSS 是否可用（不可用时给出原因，例如需要更新驱动）、`nvngx_dlss.dll` 版本、输出分辨率和当前模式的渲染分辨率、帧时间。
 - 可以设置：启用 DLSS、模式（DLAA / 质量 / 平衡 / 性能 / 超级性能）、预设（默认 / J / K / L / M）。改动立即写入 ini。
-- 开发者：导出着色器字节码（下次启动生效）、抓取下一帧。
+  目前只有 DLAA 生效，超分档位要等 P3。
+- 开发者：导出着色器字节码（下次启动生效）、抓取下一帧、反转抖动方向（画面发糊或细线闪烁时用来对比）。
 - 设置文件是 `bin\win_x64\ets2dlss\ets2dlss.ini`：
 
   ```ini
@@ -88,6 +111,7 @@ dinput8.dll（本项目，放在游戏目录）
   Preset=0       ; 0 默认, 10 J, 11 K, 12 L, 13 M
   MenuKey=45     ; 虚拟键码，十进制。45 = Insert
   DumpShaders=0  ; 1 = 游戏创建着色器时把字节码存到 ets2dlss\shaders，供抓帧反汇编
+  InvertJitter=0 ; 1 = 把抖动取反后交给 DLSS，用来核对方向
   ```
 
 ## 抓帧
@@ -133,7 +157,10 @@ xmake project -k compile_commands
 - 钩子是否装上，包括设备早于 DLL 存在时，之后创建的着色器能否被认出；
 - 抓帧文件里有没有它的全屏 draw、像素着色器指纹、常量缓冲里的数值，以及该着色器的反汇编；
 - 菜单像素是否画在了后台缓冲上；
-- 菜单开着时 ResizeBuffers 能否成功。
+- 菜单开着时 ResizeBuffers 能否成功；
+- 每帧还跑一份 TAA 替身（深度打包 + resolve，常量按偏移绑定在动态缓冲里）：DLL 要认出这两个 pass，
+  读出 640×360 和 (0.25, −0.125) 像素的抖动，建好 DLSS 管线。WARP 上 DLSS 不可用，帧留给替身 TAA；
+  `--hw` 且旁边有 `nvngx_dlss.dll` 时，日志里要出现 `dlss active`。
 
 日志里出现 `DLSS-SR available=1` 说明 NGX 在这台机器上能用。
 
@@ -141,9 +168,9 @@ xmake project -k compile_commands
 
 - [x] **P0** 骨架：代理 + 钩子 + NGX 探测，CI 里用 WARP 假游戏跑集成测试
 - [x] **P5（提前）** 游戏内菜单和 ini 配置；菜单打开时屏蔽 DirectInput 键鼠
-- [ ] **P1** 抓一帧：定位原生 TAA resolve pass，弄清 color、depth、MV 的绑定槽位，以及 jitter 在哪个常量缓冲
-  （抓帧工具已完成，见上文；分析进行中）
-- [ ] **P2** 用 DLSS 替换 TAA resolve，先做 DLAA（100% 渲染分辨率）；菜单里的模式和预设从这里开始生效
+- [x] **P1** 抓一帧：TAA resolve 是一个全屏 draw，color 在 t1；视图空间 z 在深度打包 pass 的 t12.w；
+  没有运动矢量纹理；抖动在动态常量缓冲 cb0 的第 8 行
+- [ ] **P2** 用 DLSS 替换 TAA resolve，先做 DLAA（100% 渲染分辨率）：已接上，CI 替身验证检测与回退，游戏内效果实测中
 - [ ] **P3** DLSS 超分：游戏渲染缩放设到 100% 以下，DLSS 输出全分辨率；采样器加 mip bias
 - [ ] **P4** DXBC 双求值运动矢量，补齐运动物体
 - [ ] **P6** 游戏正式支持 DX12 后，经 Streamline 接 DLSS 帧生成

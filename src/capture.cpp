@@ -65,6 +65,8 @@ void Append(std::string& out, std::format_string<Args...> format, Args&&... args
   std::format_to(std::back_inserter(out), format, std::forward<Args>(args)...);
 }
 
+}  // namespace
+
 // "DXBC" is followed by a 128-bit checksum of the rest of the blob: its first half names the shader at no cost.
 std::uint64_t Fingerprint(const void* bytecode, std::size_t length) {
   const auto* bytes = static_cast<const unsigned char*>(bytecode);
@@ -77,6 +79,8 @@ std::uint64_t Fingerprint(const void* bytecode, std::size_t length) {
   for (std::size_t i = 0; i < length; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
   return hash;
 }
+
+namespace {
 
 std::string ShaderName(std::uint64_t hash, Stage stage) {
   return std::format("{:016x}.{}", hash, kStageNames[static_cast<int>(stage)]);

@@ -15,6 +15,8 @@ inline constexpr wchar_t kShadersDirName[] = L"shaders";
 // is captured.
 inline constexpr wchar_t kOpenMenuEnv[] = L"ETS2DLSS_OPEN_MENU";
 inline constexpr wchar_t kCaptureEnv[] = L"ETS2DLSS_CAPTURE";
+// The stand-in game's TAA and depth packer shaders, as "taa,depth" fingerprints in hex: the game's are built in.
+inline constexpr wchar_t kTaaShadersEnv[] = L"ETS2DLSS_TAA_SHADERS";
 
 inline constexpr char kHooked[] = "hooked";
 inline constexpr char kFirstPresent[] = "first present";
@@ -28,5 +30,13 @@ inline constexpr char kSlotRedirected[] = "vtable slot redirected";
 inline constexpr char kGameDevice[] = "game device";
 // While the menu has input: a kind of game read it holds back, once each ("keyboard via GetDeviceState").
 inline constexpr char kInputRead[] = "input read";
+// DLSS in the TAA's place: "taa shader: taa <fingerprint> at <address>" (and "depth"), the first constants read
+// ("taa constants: render 2560x2000, jitter (0.2646, 0.2905) px"), "dlss pipeline: ready", each distinct reason the
+// game's TAA ran instead ("dlss fallback: <reason>"), and "dlss active" when DLSS takes over.
+inline constexpr char kTaaShader[] = "taa shader";
+inline constexpr char kTaaConstants[] = "taa constants";
+inline constexpr char kDlssPipeline[] = "dlss pipeline";
+inline constexpr char kDlssFallback[] = "dlss fallback";
+inline constexpr char kDlssActive[] = "dlss active";
 
 }  // namespace ets2dlss::contract

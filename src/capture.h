@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 struct ID3D11DeviceContext;
@@ -31,6 +32,9 @@ struct Call {
 namespace detail {
 inline std::atomic<bool> active{false};
 }  // namespace detail
+
+// A shader's name: the first 64 bits of the checksum in its DXBC header (a hash of the bytes for anything else).
+std::uint64_t Fingerprint(const void* bytecode, std::size_t length);
 
 // Before any shader is created (the hook thread): whether to save bytecode.
 void SetDumpShaders(bool dump);
