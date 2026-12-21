@@ -102,6 +102,8 @@ void Init(ID3D11Device* device) {
   info.PathListInfo.Length = 1;
   info.LoggingInfo.LoggingCallback = &OnNgxLog;
   info.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
+  // One copy, in ets2dlss.log: no nvngx.log / nvsdk_ngx.log beside it and no console output.
+  info.LoggingInfo.DisableOtherLoggingSinks = true;
 
   NVSDK_NGX_Result result = NVSDK_NGX_D3D11_Init_with_ProjectID(kProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, kEngineVersion,
                                                                 dataDir.c_str(), device, &info);
