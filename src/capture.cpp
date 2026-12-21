@@ -351,7 +351,10 @@ void Record(ID3D11DeviceContext* context, const Call& call) {
   t_recording = false;
 }
 
-void Request() { g_requested.store(true, std::memory_order_relaxed); }
+void Request() {
+  g_requested.store(true, std::memory_order_relaxed);
+  spdlog::info("capture requested");
+}
 
 void AfterPresent(IDXGISwapChain* swapChain) {
   if (!g_requested.exchange(false, std::memory_order_relaxed)) return;
