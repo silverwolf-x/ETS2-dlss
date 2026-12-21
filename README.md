@@ -84,6 +84,8 @@ dinput8.dll（本项目，放在游戏目录）
 3. **备输入。** 一个 8×8 计算着色器从视图空间 z 算反向深度，并按 TAA 自己的重投影公式算相机运动矢量
    （不做膨胀，DLSS 自己会做）。
 4. **跑 DLSS。** 在 DLL 自己的 `ID3DDeviceContextState` 里调 NGX，再一次切回游戏的状态，不逐个保存、恢复绑定。
+   ETS2 在渲染线程画、在主线程 Present，所以整段工作持有设备锁（`ID3D11Multithread`），菜单绘制也一样，
+   另一个线程的调用插不进来。帧序号按深度打包 pass 计，不跟 Present 走。
 5. **写回。** TAA 的输出纹理没有 UAV，所以换上一个小像素着色器，沿用游戏这次 draw 的目标、顶点和常量：
    RT0 写 DLSS 的结果，RT1 写同一颜色加 TAA 的历史标志位。关掉 DLSS 时，游戏的 TAA 能直接接着用这份历史。
 
@@ -112,6 +114,7 @@ DLAA 的输入输出都是游戏的渲染分辨率（`config.cfg` 的 `r_scale_x
   MenuKey=45     ; 虚拟键码，十进制。45 = Insert
   DumpShaders=0  ; 1 = 游戏创建着色器时把字节码存到 ets2dlss\shaders，供抓帧反汇编
   InvertJitter=0 ; 1 = 把抖动取反后交给 DLSS，用来核对方向
+  ; DlssSkip=resolve  开发用，只能手写：跳过 inputs / ngx / resolve 中的若干步，用来二分定位问题
   ```
 
 ## 抓帧

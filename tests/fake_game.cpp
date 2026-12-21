@@ -553,6 +553,8 @@ int wmain(int argc, wchar_t** argv) {
       std::string(contract::kDlssPipeline) + ": ready",
       hardware ? std::format("{}: DLAA {}x{}", contract::kDlssActive, game.taaWidth, game.taaHeight)
                : std::string(contract::kDlssFallback) + ": DLSS 不可用",
+      // On a GPU, DLSS's first frame must also finish there.
+      hardware ? std::string(contract::kDlssGpu) + ": 1 frames finished" : std::string(contract::kDlssPipeline) + ": ready",
   };
   if (!WaitForLog(milestones, &game)) return 1;
 

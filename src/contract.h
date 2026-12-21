@@ -17,9 +17,6 @@ inline constexpr wchar_t kOpenMenuEnv[] = L"ETS2DLSS_OPEN_MENU";
 inline constexpr wchar_t kCaptureEnv[] = L"ETS2DLSS_CAPTURE";
 // The stand-in game's TAA and depth packer shaders, as "taa,depth" fingerprints in hex: the game's are built in.
 inline constexpr wchar_t kTaaShadersEnv[] = L"ETS2DLSS_TAA_SHADERS";
-// Developer bisection: DLSS stages to leave out, any of "inputs", "ngx" and "resolve"; without the resolve, the game's
-// TAA draws the frame after DLSS has run.
-inline constexpr wchar_t kDlssSkipEnv[] = L"ETS2DLSS_DLSS_SKIP";
 
 inline constexpr char kHooked[] = "hooked";
 inline constexpr char kFirstPresent[] = "first present";
@@ -41,6 +38,8 @@ inline constexpr char kTaaConstants[] = "taa constants";
 inline constexpr char kDlssPipeline[] = "dlss pipeline";
 inline constexpr char kDlssFallback[] = "dlss fallback";
 inline constexpr char kDlssActive[] = "dlss active";
+// The DLSS frames finished on the GPU so far, at 1, 10, 100...: "dlss gpu: 1 frames finished".
+inline constexpr char kDlssGpu[] = "dlss gpu";
 // Once, when Present reports the device gone: "device removed: Present 0x887A0005, reason 0x887A0006, dlss: <status>".
 inline constexpr char kDeviceRemoved[] = "device removed";
 

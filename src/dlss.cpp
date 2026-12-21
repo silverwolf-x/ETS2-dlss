@@ -18,11 +18,13 @@
 #include <cwchar>
 #include <format>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "capture.h"
+#include "context_lock.h"
 #include "contract.h"
 #include "ngx.h"
 #include "settings.h"
@@ -103,22 +105,10 @@ Fingerprints GameShaders() {
   return shaders;
 }
 
-// Developer bisection (kDlssSkipEnv): the stages left out.
-struct Skip {
-  bool inputs = false;
-  bool ngx = false;
-  bool resolve = false;
-};
-
-Skip SkippedStages() {
-  wchar_t value[64]{};
-  const DWORD length = GetEnvironmentVariableW(contract::kDlssSkipEnv, value, static_cast<DWORD>(std::size(value)));
-  if (length == 0 || length >= std::size(value)) return {};
-  const Skip skip{std::wcsstr(value, L"inputs") != nullptr, std::wcsstr(value, L"ngx") != nullptr,
-                  std::wcsstr(value, L"resolve") != nullptr};
-  spdlog::warn("{}: leaving out inputs {}, ngx {}, resolve {}", contract::kDlssPipeline, skip.inputs, skip.ngx, skip.resolve);
-  return skip;
-}
+// Developer bisection (Settings::dlssSkip): the stages left out.
+constexpr unsigned kSkipInputs = 1;
+constexpr unsigned kSkipNgx = 2;
+constexpr unsigned kSkipResolve = 4;
 
 std::atomic<ID3D11PixelShader*> g_taaShader{nullptr};
 std::atomic<ID3D11PixelShader*> g_depthShader{nullptr};
@@ -136,6 +126,7 @@ std::atomic<bool> g_applied{false};  // Apply has run: the settings below are th
 std::atomic<bool> g_enabled{false};
 std::atomic<int> g_preset{0};
 std::atomic<bool> g_invertJitter{false};
+std::atomic<unsigned> g_skip{0};
 
 // Render thread from here on.
 struct Pipeline {
@@ -152,17 +143,28 @@ struct Pipeline {
   ComPtr<ID3D11UnorderedAccessView> depthView;
   ComPtr<ID3D11UnorderedAccessView> motionView;
   ComPtr<ID3D11ShaderResourceView> outputView;
+  ComPtr<ID3D11Query> heartbeat;
+  std::uint64_t beatFrames = 0;  // DLSS frames before the pending heartbeat; 0 when none is pending
+  std::uint64_t nextBeat = 1;
 };
 
 Pipeline g;
-ComPtr<ID3D11ShaderResourceView> g_viewZ;  // from this frame's depth packer draw
-std::uint64_t g_frame = 1;
-std::uint64_t g_viewZFrame = 0;
-std::uint64_t g_resolvedFrame = 0;
+ComPtr<ID3D11ShaderResourceView> g_viewZ;  // from the depth packer, until the TAA pass after it
+std::uint64_t g_taaFrame = 0;               // depth packer draws so far
+std::uint64_t g_resolvedFrame = 0;          // the last of them DLSS drew
+std::uint64_t g_evaluations = 0;
 bool g_active = false;
 bool g_constantsLogged = false;
-std::string g_status = "未检测到游戏的 TAA";
 std::vector<std::string> g_logged;
+
+// Also read by the menu, on the thread that presents.
+std::mutex g_statusMutex;
+std::string g_status = "未检测到游戏的 TAA";
+
+void SetStatus(std::string status) {
+  const std::lock_guard lock(g_statusMutex);
+  g_status = std::move(status);
+}
 
 bool Fallback(std::string reason) {
   g_active = false;
@@ -170,8 +172,23 @@ bool Fallback(std::string reason) {
     spdlog::info("{}: {}", contract::kDlssFallback, reason);
     g_logged.push_back(reason);
   }
-  g_status = std::move(reason);
+  SetStatus(std::move(reason));
   return false;
+}
+
+// One event query at a time behind DLSS's work: once it completes, every DLSS frame up to it has finished on the GPU.
+// Logged at 1, 10, 100... frames, so a GPU hang shows how far DLSS got.
+void Heartbeat(ID3D11DeviceContext* context) {
+  if (!g.heartbeat) return;
+  if (g.beatFrames != 0) {
+    if (context->GetData(g.heartbeat.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return;
+    if (g.beatFrames >= g.nextBeat) {
+      spdlog::info("{}: {} frames finished", contract::kDlssGpu, g.beatFrames);
+      g.nextBeat *= 10;
+    }
+  }
+  context->End(g.heartbeat.Get());
+  g.beatFrames = g_evaluations;
 }
 
 // The game's constants, read where it wrote them. D3D11 does not promise that memory after Unmap: a fault leaves the
@@ -242,10 +259,15 @@ bool CreatePipeline(ID3D11DeviceContext* context) {
                                                            nullptr, &g.state)));
   if (g.broken) {
     spdlog::error("{}: failed", contract::kDlssPipeline);
-  } else {
-    spdlog::info("{}: ready", contract::kDlssPipeline);
+    return false;
   }
-  return !g.broken;
+  const D3D11_QUERY_DESC event{D3D11_QUERY_EVENT, 0};
+  if (FAILED(device->CreateQuery(&event, &g.heartbeat))) spdlog::warn("{}: no GPU heartbeat", contract::kDlssPipeline);
+  ComPtr<ID3D11Multithread> multithread;
+  const bool shared =
+      SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&multithread))) && multithread->GetMultithreadProtected() != FALSE;
+  spdlog::info("{}: ready, multithread protected {}", contract::kDlssPipeline, shared);
+  return true;
 }
 
 bool CreateTargets(ngx::Size size, DXGI_FORMAT colorFormat) {
@@ -280,11 +302,12 @@ bool CreateTargets(ngx::Size size, DXGI_FORMAT colorFormat) {
 // The TAA pass, with the game's state as it set it up for its own shader.
 bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw, ID3D11PixelShader* taa) {
   // The settings arrive with the first Present; a TAA pass drawn before that is the game's, with nothing to report.
-  if (!g_applied.load(std::memory_order_relaxed)) return false;
+  if (!g_applied.load(std::memory_order_acquire)) return false;
   if (!g_enabled.load(std::memory_order_relaxed)) {
     ngx::ReleaseFeature();
     return Fallback("已关闭，游戏自己的 TAA 在用");
   }
+  const ContextLock lock(context);
   if (!CreatePipeline(context)) return Fallback("DLSS 的着色器建不起来，见日志");
   ComPtr<ID3D11ShaderResourceView> colorView;
   ComPtr<ID3D11RenderTargetView> targetView;
@@ -323,18 +346,18 @@ bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw, ID3D11PixelS
     spdlog::info("{}: render {}x{}, jitter ({:.4f}, {:.4f}) px", contract::kTaaConstants, size.width, size.height, jitterX,
                  jitterY);
   }
-  if (g_viewZFrame != g_frame || !g_viewZ) return Fallback("这一帧没有视图深度");
+  if (!g_viewZ) return Fallback("这一帧没有视图深度");
   const ngx::Status& status = ngx::GetStatus();
   if (!status.available) return Fallback(std::format("DLSS 不可用：{}", status.detail));
   if (!CreateTargets(size, colorDesc.Format)) return Fallback("建不了 DLSS 的纹理");
 
   ComPtr<ID3D11Resource> color;
   colorView->GetResource(&color);
-  static const Skip skip = SkippedStages();
+  const unsigned skip = g_skip.load(std::memory_order_relaxed);
   const float sign = g_invertJitter.load(std::memory_order_relaxed) ? -1.0f : 1.0f;
   ComPtr<ID3DDeviceContextState> gameState;
   g.context->SwapDeviceContextState(g.state.Get(), &gameState);
-  if (!skip.inputs) {
+  if ((skip & kSkipInputs) == 0) {
     g.context->CSSetConstantBuffers1(0, 1, constants.GetAddressOf(), &first, &count);
     ID3D11ShaderResourceView* const viewZ = g_viewZ.Get();
     context->CSSetShaderResources(0, 1, &viewZ);
@@ -345,20 +368,23 @@ bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw, ID3D11PixelS
     ID3D11UnorderedAccessView* const noTargets[2]{};
     context->CSSetUnorderedAccessViews(0, 2, noTargets, nullptr);
   }
-  const bool evaluated = skip.ngx || ngx::Evaluate(context, {.color = color.Get(),
-                                                             .depth = g.depth.Get(),
-                                                             .motion = g.motion.Get(),
-                                                             .output = g.output.Get(),
-                                                             .size = size,
-                                                             .jitterX = sign * jitterX,
-                                                             .jitterY = sign * jitterY,
-                                                             .reset = g_resolvedFrame + 1 != g_frame,
-                                                             .preset = g_preset.load(std::memory_order_relaxed)});
+  const bool evaluated = (skip & kSkipNgx) != 0 ||
+                         ngx::Evaluate(context, {.color = color.Get(),
+                                                 .depth = g.depth.Get(),
+                                                 .motion = g.motion.Get(),
+                                                 .output = g.output.Get(),
+                                                 .size = size,
+                                                 .jitterX = sign * jitterX,
+                                                 .jitterY = sign * jitterY,
+                                                 .reset = g_resolvedFrame + 1 != g_taaFrame,
+                                                 .preset = g_preset.load(std::memory_order_relaxed)});
   context->ClearState();  // ours: no game resource stays referenced from it
   g.context->SwapDeviceContextState(gameState.Get(), nullptr);
   if (!evaluated) return Fallback("DLSS 运行失败，见日志");
-  if (skip.resolve) {
-    g_resolvedFrame = g_frame;
+  ++g_evaluations;
+  Heartbeat(context);
+  if ((skip & kSkipResolve) != 0) {
+    g_resolvedFrame = g_taaFrame;
     return false;
   }
 
@@ -371,13 +397,13 @@ bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw, ID3D11PixelS
   context->PSSetShader(taa, nullptr, 0);
   context->PSSetShaderResources(kOutputSlot, 1, slot.GetAddressOf());
 
-  g_resolvedFrame = g_frame;
+  g_resolvedFrame = g_taaFrame;
   if (!g_active) {
     g_active = true;
     spdlog::info("{}: DLAA {}x{}, preset {}, jitter sign {}", contract::kDlssActive, size.width, size.height,
                  g_preset.load(std::memory_order_relaxed), sign);
+    SetStatus(std::format("已接管：DLAA {}×{}", size.width, size.height));
   }
-  g_status = std::format("已接管：DLAA {}×{}", size.width, size.height);
   return true;
 }
 
@@ -413,9 +439,10 @@ bool Draw(ID3D11DeviceContext* context, unsigned vertices, unsigned start, DrawF
   if (!bound || (bound.Get() != taa && bound.Get() != depth)) return false;
   if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
   if (bound.Get() == depth) {
+    // The depth packer starts a frame's TAA work, on the thread that draws it: ETS2 presents on another.
+    ++g_taaFrame;
     g_viewZ.Reset();
     context->PSGetShaderResources(kViewZSlot, 1, &g_viewZ);
-    g_viewZFrame = g_frame;
     return false;
   }
   const bool resolved = Resolve(context, start, draw, taa);
@@ -423,15 +450,22 @@ bool Draw(ID3D11DeviceContext* context, unsigned vertices, unsigned start, DrawF
   return resolved;
 }
 
-void OnPresent() { ++g_frame; }
-
 void Apply(const Settings& settings) {
   g_enabled.store(settings.enabled, std::memory_order_relaxed);
   g_preset.store(settings.preset, std::memory_order_relaxed);
   g_invertJitter.store(settings.invertJitter, std::memory_order_relaxed);
-  g_applied.store(true, std::memory_order_relaxed);
+  const unsigned skip = (settings.dlssSkip.inputs ? kSkipInputs : 0u) | (settings.dlssSkip.ngx ? kSkipNgx : 0u) |
+                        (settings.dlssSkip.resolve ? kSkipResolve : 0u);
+  if (g_skip.exchange(skip, std::memory_order_relaxed) != skip && skip != 0) {
+    spdlog::warn("{}: leaving out inputs {}, ngx {}, resolve {}", contract::kDlssPipeline, settings.dlssSkip.inputs,
+                 settings.dlssSkip.ngx, settings.dlssSkip.resolve);
+  }
+  g_applied.store(true, std::memory_order_release);
 }
 
-std::string StatusText() { return g_status; }
+std::string StatusText() {
+  const std::lock_guard lock(g_statusMutex);
+  return g_status;
+}
 
 }  // namespace ets2dlss::dlss

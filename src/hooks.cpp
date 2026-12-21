@@ -223,7 +223,6 @@ void FirstPresent(IDXGISwapChain* swapChain) {
 bool IsFrame(const PresentScope& scope, UINT flags) { return scope.outermost() && (flags & DXGI_PRESENT_TEST) == 0; }
 
 void BeforeFrame(IDXGISwapChain* swapChain) {
-  dlss::OnPresent();
   capture::BeforePresent();
   std::call_once(g_firstPresent, FirstPresent, swapChain);
   overlay::OnPresent(swapChain);

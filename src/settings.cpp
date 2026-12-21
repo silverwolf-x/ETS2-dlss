@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <string>
+#include <iterator>
+#include <string_view>
 
 #include "contract.h"
 #include "runtime.h"
@@ -44,6 +46,10 @@ Settings LoadSettings() {
   settings.menuKey = key > 0 && key < 256 ? key : defaults.menuKey;
   settings.dumpShaders = ReadInt(path, contract::kDumpShadersKey, defaults.dumpShaders ? 1 : 0) != 0;
   settings.invertJitter = ReadInt(path, L"InvertJitter", defaults.invertJitter ? 1 : 0) != 0;
+  wchar_t skip[64]{};
+  GetPrivateProfileStringW(kSection, L"DlssSkip", L"", skip, static_cast<DWORD>(std::size(skip)), path.c_str());
+  const std::wstring_view skipText(skip);
+  settings.dlssSkip = {skipText.contains(L"inputs"), skipText.contains(L"ngx"), skipText.contains(L"resolve")};
   return settings;
 }
 

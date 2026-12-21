@@ -24,8 +24,6 @@ void OnPixelShader(const void* bytecode, std::size_t length, ID3D11PixelShader* 
 void OnMap(ID3D11DeviceContext* context, ID3D11Resource* resource, void* data);
 // From Draw. True when this was the TAA pass and DLSS drew it; false leaves the draw to the game.
 bool Draw(ID3D11DeviceContext* context, unsigned vertices, unsigned start, DrawFn draw);
-// Render thread, once per frame, before Present.
-void OnPresent();
 // Render thread: the settings as loaded, and after every change in the menu.
 void Apply(const Settings& settings);
 // Render thread: one line for the menu.

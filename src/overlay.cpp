@@ -20,6 +20,7 @@
 #include <string>
 
 #include "capture.h"
+#include "context_lock.h"
 #include "contract.h"
 #include "dlss.h"
 #include "ngx.h"
@@ -348,6 +349,8 @@ DXGI_FORMAT ViewFormat(DXGI_FORMAT format) {
 void Render(IDXGISwapChain* swapChain) {
   DXGI_SWAP_CHAIN_DESC desc{};
   if (FAILED(swapChain->GetDesc(&desc))) return;
+  // Atomic against the game's render thread: the backend saves the pipeline, draws and puts it back.
+  const ContextLock lock(g.context.Get());
   // A fresh view every frame, gone before Present returns: a view kept across frames would hold the back buffer and make
   // the game's ResizeBuffers fail.
   ComPtr<ID3D11Texture2D> backBuffer;
