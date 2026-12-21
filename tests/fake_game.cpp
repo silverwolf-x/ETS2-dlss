@@ -602,6 +602,9 @@ int wmain(int argc, wchar_t** argv) {
       std::string(contract::kTaaShader) + ": taa " + shaders.taa,
       std::string(contract::kTaaShader) + ": depth " + shaders.depth,
       std::format("{}: render {}x{}, jitter (0.2500, -0.1250) px", contract::kTaaConstants, game.taaWidth, game.taaHeight),
+      // The swapchain is 640x360: the TAA matches it on WARP; on a GPU it runs at the game's scaled scene size.
+      hardware ? std::format("{}: TAA {}x{}, output 640x360", contract::kRenderScale, game.taaWidth, game.taaHeight)
+               : std::format("{}: TAA {}x{} matches output", contract::kRenderScale, game.taaWidth, game.taaHeight),
       std::string(contract::kDlssPipeline) + ": ready",
       hardware ? std::format("{}: DLAA {}x{}", contract::kDlssActive, game.taaWidth, game.taaHeight)
                : std::string(contract::kDlssFallback) + ": DLSS 不可用",
@@ -621,8 +624,12 @@ int wmain(int argc, wchar_t** argv) {
   game.context->ClearState();
   if (FAILED(hr = game.swapChain->ResizeBuffers(0, 800, 450, DXGI_FORMAT_UNKNOWN, 0))) {
     failures += Fail("ResizeBuffers with the menu open", hr);
-  } else if (!MenuVisible(game, 800, 450)) {
-    failures += Fail("menu not on the back buffer after ResizeBuffers");
+  } else {
+    if (!MenuVisible(game, 800, 450)) failures += Fail("menu not on the back buffer after ResizeBuffers");
+    // The TAA keeps its size while the output grew, as when the game's Scaling is not 100%: the proxy says so.
+    const std::string scaled =
+        std::format("{}: TAA {}x{}, output 800x450", contract::kRenderScale, game.taaWidth, game.taaHeight);
+    if (!WaitForLog(std::span(&scaled, 1), &game)) failures += Fail("no render scale mismatch after ResizeBuffers");
   }
   // On a GPU, DLSS keeps running for a while: a GPU hang only shows once the driver has reset the device, two seconds
   // or more later.

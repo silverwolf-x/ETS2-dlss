@@ -229,6 +229,10 @@ bool IsFrame(const PresentScope& scope, UINT flags) { return scope.outermost() &
 void BeforeFrame(IDXGISwapChain* swapChain) {
   capture::BeforePresent();
   std::call_once(g_firstPresent, FirstPresent, swapChain);
+  // The output the game scales its scene to; GetDesc only copies the swapchain's description.
+  if (DXGI_SWAP_CHAIN_DESC desc{}; SUCCEEDED(swapChain->GetDesc(&desc))) {
+    dlss::OnOutputSize(desc.BufferDesc.Width, desc.BufferDesc.Height);
+  }
   overlay::OnPresent(swapChain);
 }
 

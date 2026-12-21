@@ -33,5 +33,16 @@ void Apply(const Settings& settings);
 std::string StatusText();
 // Any thread: the render size the game's TAA last ran at, once its constants checked out; nothing until then.
 std::optional<ngx::Size> RenderSize();
+// The thread that presents, every frame: the swapchain's back buffer size, which the game scales its scene to.
+void OnOutputSize(unsigned width, unsigned height);
+// The game's scene size and the output it scales it to.
+struct RenderScale {
+  ngx::Size render;
+  ngx::Size output;
+  friend bool operator==(const RenderScale&, const RenderScale&) = default;
+};
+// Any thread: the TAA's render size and the output once they have held for a few frames, when they differ (the game's
+// Scaling is not 100%: DLAA runs at the scene size and the game scales its result); nothing when they match.
+std::optional<RenderScale> GameScaling();
 
 }  // namespace ets2dlss::dlss

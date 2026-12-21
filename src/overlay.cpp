@@ -293,6 +293,12 @@ void DrawMenu(const DXGI_SWAP_CHAIN_DESC& desc) {
     } else {
       ImGui::Text("输出 %u×%u", output.width, output.height);
     }
+    if (const std::optional<dlss::RenderScale> scaling = dlss::GameScaling()) {
+      ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
+                         "注意：游戏缩放不是 100%%（场景 %u×%u，输出 %u×%u）。DLAA 按场景尺寸运行后再由游戏缩放；要原生 1:1 "
+                         "请把游戏图形设置里的缩放设为 100%%。",
+                         scaling->render.width, scaling->render.height, scaling->output.width, scaling->output.height);
+    }
     ImGui::Text("帧时间：%.2f ms（%.0f FPS）", g.frameMs, g.frameMs > 0.0 ? 1000.0 / g.frameMs : 0.0);
     ImGui::Text("接管游戏 TAA：%s", dlss::StatusText().c_str());
 

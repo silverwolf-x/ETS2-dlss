@@ -138,6 +138,8 @@ std::atomic<bool> g_enabled{false};
 std::atomic<int> g_preset{0};
 std::atomic<bool> g_invertJitter{false};
 std::atomic<unsigned> g_skip{0};
+// The swapchain's size, set by the thread that presents: width in the high half, 0 before the first Present.
+std::atomic<std::uint64_t> g_outputSize{0};
 
 // Render thread from here on.
 
@@ -192,11 +194,18 @@ bool g_active = false;
 bool g_constantsLogged = false;
 ngx::Size g_reportedSize;  // what RenderSize() hands out, as last set
 std::vector<std::string> g_logged;
+// The TAA's size against the output. A pair counts once it has held for kScaleSettleFrames TAA frames in a row, so the
+// frames between the game resizing the swapchain and re-creating its targets go unreported; each pair is logged once.
+constexpr unsigned kScaleSettleFrames = 3;
+RenderScale g_scaleSeen;
+unsigned g_scaleFrames = 0;
+std::vector<RenderScale> g_scalesLogged;
 
 // Also read by the menu, on the thread that presents.
 std::mutex g_statusMutex;
 std::string g_status = "未检测到游戏的 TAA";
 ngx::Size g_renderSize;  // the game's TAA, once its constants matched its colour input
+RenderScale g_scale;     // the pair last settled; render == output when the game does not scale
 
 void SetStatus(std::string status) {
   const std::lock_guard lock(g_statusMutex);
@@ -209,6 +218,33 @@ void ReportRenderSize(ngx::Size size) {
   g_reportedSize = size;
   const std::lock_guard lock(g_statusMutex);
   g_renderSize = size;
+}
+
+// Each TAA frame whose constants checked out: one atomic load and a compare while nothing changes.
+void CheckRenderScale(ngx::Size render) {
+  const std::uint64_t packed = g_outputSize.load(std::memory_order_relaxed);
+  const RenderScale scale{.render = render,
+                          .output = {.width = static_cast<unsigned>(packed >> 32),
+                                     .height = static_cast<unsigned>(packed & 0xFFFFFFFFu)}};
+  if (scale.output.width == 0) return;
+  if (scale != g_scaleSeen) {
+    g_scaleSeen = scale;
+    g_scaleFrames = 0;
+  }
+  if (g_scaleFrames == kScaleSettleFrames || ++g_scaleFrames < kScaleSettleFrames) return;
+  {
+    const std::lock_guard lock(g_statusMutex);
+    g_scale = scale;
+  }
+  if (std::ranges::contains(g_scalesLogged, scale)) return;
+  g_scalesLogged.push_back(scale);
+  if (scale.render == scale.output) {
+    spdlog::info("{}: TAA {}x{} matches output", contract::kRenderScale, render.width, render.height);
+    return;
+  }
+  spdlog::info("{}: TAA {}x{}, output {}x{} — game scaling is not 100%; DLAA runs at the scene size and the game scales it "
+               "to the output; set the game's scaling to 100% for native DLAA",
+               contract::kRenderScale, render.width, render.height, scale.output.width, scale.output.height);
 }
 
 bool Fallback(std::string reason) {
@@ -453,6 +489,7 @@ std::expected<TaaFrame, std::string> Inspect(ID3D11DeviceContext* context) {
     return Reject("TAA 的常量和渲染尺寸对不上");
   }
   ReportRenderSize(size);
+  CheckRenderScale(size);
   if (!g_constantsLogged) {
     g_constantsLogged = true;
     spdlog::info("{}: render {}x{}, jitter ({:.4f}, {:.4f}) px", contract::kTaaConstants, size.width, size.height, jitterX,
@@ -498,6 +535,8 @@ bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw) {
   if (const ngx::Status& status = ngx::GetStatus(); !status.available) {
     return Fallback(std::format("DLSS 不可用：{}", status.detail));
   }
+  // A new size (the game re-made its targets, e.g. for another Scaling): new textures, and DLSS starts its history over.
+  const bool resized = g.size != frame.size;
   if (!CreateTargets(frame.size, frame.format)) return Fallback("建不了 DLSS 的纹理");
 
   const unsigned skip = g_skip.load(std::memory_order_relaxed);
@@ -524,7 +563,7 @@ bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw) {
                                         .size = frame.size,
                                         .jitterX = sign * frame.jitterX,
                                         .jitterY = sign * frame.jitterY,
-                                        .reset = g_resolvedFrame + 1 != g_taaFrame,
+                                        .reset = resized || g_resolvedFrame + 1 != g_taaFrame,
                                         .preset = g_preset.load(std::memory_order_relaxed)});
     saved.Restore();  // once: the destructor leaves it at that
   }
@@ -619,6 +658,16 @@ std::optional<ngx::Size> RenderSize() {
   const std::lock_guard lock(g_statusMutex);
   if (g_renderSize.width == 0) return std::nullopt;
   return g_renderSize;
+}
+
+void OnOutputSize(unsigned width, unsigned height) {
+  g_outputSize.store((std::uint64_t{width} << 32) | height, std::memory_order_relaxed);
+}
+
+std::optional<RenderScale> GameScaling() {
+  const std::lock_guard lock(g_statusMutex);
+  if (g_scale.render.width == 0 || g_scale.render == g_scale.output) return std::nullopt;
+  return g_scale;
 }
 
 }  // namespace ets2dlss::dlss

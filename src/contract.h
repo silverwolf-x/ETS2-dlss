@@ -40,6 +40,9 @@ inline constexpr char kDlssFallback[] = "dlss fallback";
 inline constexpr char kDlssActive[] = "dlss active";
 // The DLSS frames finished on the GPU so far, at 1, 10, 100...: "dlss gpu: 1 frames finished".
 inline constexpr char kDlssGpu[] = "dlss gpu";
+// The TAA's render size against the swapchain's, once per pair: "render scale: TAA 2560x1600 matches output", or
+// "render scale: TAA 2560x2000, output 2560x1600 — ..." when the game scales its scene (its Scaling setting not 100%).
+inline constexpr char kRenderScale[] = "render scale";
 // Once, when Present reports the device gone: "device removed: Present 0x887A0005, reason 0x887A0006, dlss: <status>".
 inline constexpr char kDeviceRemoved[] = "device removed";
 
