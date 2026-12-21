@@ -3,21 +3,25 @@
 给 Euro Truck Simulator 2 / American Truck Simulator（DX11）注入 NVIDIA DLSS 超分辨率（DLSS-SR / DLAA）。
 只用 NVIDIA 官方 [DLSS SDK](https://github.com/NVIDIA/DLSS)，不含任何其他 mod 的代码或着色器。
 
-> **状态：P0 + 菜单。** 能挂进游戏进程，拿到交换链和 D3D11 设备，初始化 NGX 并探测 DLSS，游戏内按 Insert 打开设置菜单。
-> 还没有替换任何渲染（P1/P2 接管游戏 TAA）。
+> **状态：P0 + 菜单 + 抓帧工具。** 能挂进游戏进程，拿到交换链和 D3D11 设备，初始化 NGX 并探测 DLSS，游戏内按 Insert
+> 打开设置菜单，能在游戏里抓一帧来分析渲染流程。还没有替换任何渲染（P2 接管游戏 TAA）。
 
 ## 工作原理
 
 ```
 eurotrucks2.exe / amtrucks.exe
- │ 渲染器先起来（game.log：DXGI 在 7.4 s 建好交换链）
- │ 之后才在运行时 LoadLibrary("dinput8.dll") 初始化键鼠（game.log：[di8] 在 19 s）
+ │ 实测：进程启动 0.4 s 后 dinput8.dll 就被加载，早于 D3D 设备（game.log：7.2 s）
+ │ （game.log 里 19 s 的 [di8] 只是 DirectInput 初始化，不是 DLL 加载）
  ▼
 dinput8.dll（本项目，放在游戏目录）
  ├─ 导出：6 个全部转发到 System32\dinput8.dll（perfect-dll-proxy 生成，无桩代码）
  ├─ DllMain：只开一个线程（加载器锁下不能建 D3D / DirectInput 对象）
- ├─ 线程：建一个 8×8 的 WARP 探针交换链 → 取虚表 → MinHook 挂 Present / Present1
- │         所有 DXGI 交换链共用这份实现，所以游戏的交换链不管早于还是晚于我们创建都能接管
+ ├─ 线程：建一个 8×8 的 WARP 探针设备和交换链 → 取虚表 → MinHook 挂：
+ │         IDXGISwapChain::Present / Present1
+ │         ID3D11Device::Create{Vertex,Pixel,Compute}Shader（记下每个着色器的 DXBC 指纹）
+ │         ID3D11DeviceContext 的 Draw* / Dispatch* / Copy* / ExecuteCommandList（只在抓帧时记录）
+ │         所有 D3D11 设备、立即上下文、DXGI 交换链各自共用一份实现，
+ │         所以游戏的对象不管早于还是晚于我们创建都能接管
  ├─ 线程：建一个探针键盘设备 → 挂 IDirectInputDevice8{W,A}::GetDeviceState / GetDeviceData
  ├─ 首次 Present：NGX 初始化（ProjectID + CUSTOM 引擎），记录 DLSS-SR 是否可用
  └─ 每次 Present：轮询菜单热键；菜单打开时用 Dear ImGui 画在后台缓冲上
@@ -43,6 +47,11 @@ dinput8.dll（本项目，放在游戏目录）
    - 输入用轮询，不子类化窗口，所以不依赖游戏用的是哪种输入 API。
      菜单打开时，DirectInput 读到的键盘、鼠标是空闲状态（方向键、空格不会开动卡车）；方向盘和手柄不拦。
    - 设置用 Win32 自带的 ini API 读写，不引入解析库。
+6. **分析渲染流程不靠 RenderDoc，抓帧做进 DLL 里。** 接管 TAA 时，DLL 每次启动都得自己认出 TAA 着色器，
+   这一步本来就要在运行时完成，RenderDoc 只是开发时的捷径。所以识别和分析用的是同一套钩子：
+   - 着色器的指纹直接取 DXBC 头里自带的 128 位校验和（前 64 位），不额外计算哈希；
+   - 平时 draw 钩子只读一个原子标志，每帧几千个 draw 合计约几微秒；
+   - 反汇编用系统自带的 `d3dcompiler_47.dll`（菜单本来就延迟加载它），不新增依赖。
 5. **不造轮子，依赖一律用最新：**
 
    | 用途 | 组件 | 版本 |
@@ -61,15 +70,31 @@ dinput8.dll（本项目，放在游戏目录）
 - 方向键移动，空格确认，Tab 切换；窗口获得焦点时也可以用鼠标。
 - 显示内容：显卡、DLSS 是否可用（不可用时给出原因，例如需要更新驱动）、`nvngx_dlss.dll` 版本、输出分辨率和当前模式的渲染分辨率、帧时间。
 - 可以设置：启用 DLSS、模式（DLAA / 质量 / 平衡 / 性能 / 超级性能）、预设（默认 / J / K / L / M）。改动立即写入 ini。
+- 开发者：导出着色器字节码（下次启动生效）、抓取下一帧。
 - 设置文件是 `bin\win_x64\ets2dlss\ets2dlss.ini`：
 
   ```ini
   [ets2dlss]
   Enabled=1
-  Mode=0      ; 0 DLAA, 1 质量, 2 平衡, 3 性能, 4 超级性能
-  Preset=0    ; 0 默认, 10 J, 11 K, 12 L, 13 M
-  MenuKey=45  ; 虚拟键码，十进制。45 = Insert
+  Mode=0         ; 0 DLAA, 1 质量, 2 平衡, 3 性能, 4 超级性能
+  Preset=0       ; 0 默认, 10 J, 11 K, 12 L, 13 M
+  MenuKey=45     ; 虚拟键码，十进制。45 = Insert
+  DumpShaders=0  ; 1 = 游戏创建着色器时把字节码存到 ets2dlss\shaders，供抓帧反汇编
   ```
+
+## 抓帧
+
+1. 菜单里勾上「导出着色器字节码」，重启游戏（着色器在加载阶段创建，DLL 要从一开始就看到）。
+2. 进入驾驶画面，打开菜单，点「抓取下一帧」。
+3. 结果在 `bin\win_x64\ets2dlss\`：
+
+   | 文件 | 内容 |
+   |---|---|
+   | `captures\frame_*.txt` | 一帧内按顺序的每个 Draw / Dispatch / Copy：着色器指纹、视口、RT / DS / SRV / UAV（资源编号和视图格式）、常量缓冲；全屏 pass 和 Dispatch 还会转储常量缓冲里的数值。开头是资源表（尺寸、格式、绑定标志） |
+   | `shaders\<指纹>.<vs\|ps\|cs>.dxbc` | 游戏创建的着色器字节码 |
+   | `shaders\<指纹>.<vs\|ps\|cs>.asm` | 这一帧用到的着色器的反汇编 |
+
+抓帧只记录游戏自己的工作：从一次 Present 结束到下一次 Present 开始，不包括菜单的绘制。
 
 ## 构建
 
@@ -97,7 +122,8 @@ xmake project -k compile_commands
 
 `fake_game` 按游戏的真实顺序运行：先建设备和交换链并 Present，再在运行时加载 dinput8。然后它检查：
 
-- 钩子是否装上；
+- 钩子是否装上，包括设备早于 DLL 存在时，之后创建的着色器能否被认出；
+- 抓帧文件里有没有它的全屏 draw、像素着色器指纹、常量缓冲里的数值，以及该着色器的反汇编；
 - 菜单像素是否画在了后台缓冲上；
 - 菜单开着时 ResizeBuffers 能否成功。
 
@@ -108,6 +134,7 @@ xmake project -k compile_commands
 - [x] **P0** 骨架：代理 + 钩子 + NGX 探测，CI 里用 WARP 假游戏跑集成测试
 - [x] **P5（提前）** 游戏内菜单和 ini 配置；菜单打开时屏蔽 DirectInput 键鼠
 - [ ] **P1** 抓一帧：定位原生 TAA resolve pass，弄清 color、depth、MV 的绑定槽位，以及 jitter 在哪个常量缓冲
+  （抓帧工具已完成，见上文；分析进行中）
 - [ ] **P2** 用 DLSS 替换 TAA resolve，先做 DLAA（100% 渲染分辨率）；菜单里的模式和预设从这里开始生效
 - [ ] **P3** DLSS 超分：游戏渲染缩放设到 100% 以下，DLSS 输出全分辨率；采样器加 mip bias
 - [ ] **P4** DXBC 双求值运动矢量，补齐运动物体

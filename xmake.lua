@@ -31,8 +31,8 @@ target("ets2dlss")
     add_packages("minhook", "spdlog", "imgui")
     -- The package installs ten NGX .lib variants and xmake would link them all; take the static /MT one.
     add_packages("dlss", {links = is_mode("debug") and "nvsdk_ngx_s_dbg" or "nvsdk_ngx_s"})
-    add_syslinks("d3d11", "dxgi", "dxguid", "user32", "advapi32", "ole32", "version", "delayimp")
-    -- ImGui's DX11 backend compiles its shaders with d3dcompiler_47.dll: load it when the menu first opens, not with the game.
+    add_syslinks("d3d11", "dxgi", "dxguid", "d3dcompiler", "user32", "advapi32", "ole32", "version", "delayimp")
+    -- d3dcompiler_47.dll compiles the menu's shaders and disassembles captured ones: load it on first use, not with the game.
     add_shflags("/DELAYLOAD:d3dcompiler_47.dll", {force = true})
 
 -- Integration test: a stand-in game that loads the proxy the way eurotrucks2.exe does.
@@ -41,5 +41,5 @@ target("fake_game")
     add_files("tests/fake_game.cpp")
     add_includedirs("src")
     add_deps("ets2dlss")
-    add_syslinks("d3d11", "dxgi", "dxguid", "user32")
+    add_syslinks("d3d11", "dxgi", "dxguid", "d3dcompiler", "user32")
     add_tests("late_load_warp", {run_timeout = 120000})

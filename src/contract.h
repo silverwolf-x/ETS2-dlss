@@ -7,13 +7,20 @@ namespace ets2dlss::contract {
 inline constexpr wchar_t kDataDirName[] = L"ets2dlss";  // created next to dinput8.dll
 inline constexpr wchar_t kLogFileName[] = L"ets2dlss.log";
 inline constexpr wchar_t kSettingsFileName[] = L"ets2dlss.ini";
-// Debug switch: set to 1 and the menu opens on the first frame. CI has no key to press.
+inline constexpr wchar_t kSettingsSection[] = L"ets2dlss";
+inline constexpr wchar_t kDumpShadersKey[] = L"DumpShaders";
+inline constexpr wchar_t kCapturesDirName[] = L"captures";  // in the data directory
+inline constexpr wchar_t kShadersDirName[] = L"shaders";
+// Debug switches for CI, which has no key to press: set to 1, the menu opens on the first frame and the second frame
+// is captured.
 inline constexpr wchar_t kOpenMenuEnv[] = L"ETS2DLSS_OPEN_MENU";
+inline constexpr wchar_t kCaptureEnv[] = L"ETS2DLSS_CAPTURE";
 
 inline constexpr char kHooked[] = "hooked";
 inline constexpr char kFirstPresent[] = "first present";
 inline constexpr char kNgxInit[] = "ngx init";
 inline constexpr char kOverlayDrawn[] = "overlay drawn";
 inline constexpr char kMenuKey[] = "menu key";  // followed by the key's name and virtual-key code
+inline constexpr char kCaptureWritten[] = "capture written";
 
 }  // namespace ets2dlss::contract

@@ -19,6 +19,7 @@
 #include <iterator>
 #include <string>
 
+#include "capture.h"
 #include "contract.h"
 #include "ngx.h"
 #include "runtime.h"
@@ -282,6 +283,14 @@ void DrawMenu(const DXGI_SWAP_CHAIN_DESC& desc) {
     ImGui::TextUnformatted(
         "DLSS 帧生成只支持 DX12，ETS2 目前是 DX11。需要插帧请在 NVIDIA App 里给 eurotrucks2.exe 打开 Smooth Motion"
         "（驱动级，RTX 40/50）。");
+
+    ImGui::SeparatorText("开发者");
+    if (ImGui::Checkbox("导出着色器字节码（下次启动生效）", &g.settings.dumpShaders)) changed = true;
+    if (ImGui::Button("抓取下一帧")) capture::Request();
+    if (!capture::LastFile().empty()) {
+      ImGui::SameLine();
+      ImGui::TextDisabled("已写入 ets2dlss\\captures\\%s", capture::LastFile().c_str());
+    }
 
     ImGui::Separator();
     ImGui::TextDisabled("%s 开关菜单 · 方向键移动 · 空格确认 · 改动立即保存", g.menuKeyName.c_str());

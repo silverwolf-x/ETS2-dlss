@@ -14,10 +14,12 @@
 #include <mutex>
 #include <type_traits>
 
+#include "capture.h"
 #include "contract.h"
 #include "ngx.h"
 #include "overlay.h"
 #include "runtime.h"
+#include "settings.h"
 #include "vtbl_slots.h"
 
 namespace ets2dlss::hooks {
@@ -30,6 +32,18 @@ using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, con
 // The A and W device interfaces share these two signatures: neither method takes a string.
 using GetDeviceStateFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*, DWORD, void*);
 using GetDeviceDataFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*, DWORD, DIDEVICEOBJECTDATA*, DWORD*, DWORD);
+template <class Shader>
+using CreateShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, Shader**);
+using DrawFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
+using DrawIndexedFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
+using DrawInstancedFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, UINT);
+using DrawIndexedInstancedFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, INT, UINT);
+using IndirectFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
+using DispatchFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT);
+using CopyResourceFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, ID3D11Resource*);
+using CopySubresourceRegionFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, UINT, UINT, UINT,
+                                                         ID3D11Resource*, UINT, const D3D11_BOX*);
+using ExecuteCommandListFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11CommandList*, BOOL);
 
 // One hooked function: where it lives, and the trampoline that runs the original.
 template <class Fn>
@@ -44,6 +58,20 @@ Hooked<GetDeviceStateFn> g_getDeviceStateW;
 Hooked<GetDeviceStateFn> g_getDeviceStateA;
 Hooked<GetDeviceDataFn> g_getDeviceDataW;
 Hooked<GetDeviceDataFn> g_getDeviceDataA;
+Hooked<CreateShaderFn<ID3D11VertexShader>> g_createVertexShader;
+Hooked<CreateShaderFn<ID3D11PixelShader>> g_createPixelShader;
+Hooked<CreateShaderFn<ID3D11ComputeShader>> g_createComputeShader;
+Hooked<DrawFn> g_draw;
+Hooked<DrawIndexedFn> g_drawIndexed;
+Hooked<DrawInstancedFn> g_drawInstanced;
+Hooked<DrawIndexedInstancedFn> g_drawIndexedInstanced;
+Hooked<IndirectFn> g_drawInstancedIndirect;
+Hooked<IndirectFn> g_drawIndexedInstancedIndirect;
+Hooked<DispatchFn> g_dispatch;
+Hooked<IndirectFn> g_dispatchIndirect;
+Hooked<CopyResourceFn> g_copyResource;
+Hooked<CopySubresourceRegionFn> g_copySubresourceRegion;
+Hooked<ExecuteCommandListFn> g_executeCommandList;
 
 std::mutex g_hookMutex;
 std::once_flag g_firstPresent;
@@ -85,7 +113,13 @@ class PresentScope {
   bool outermost_;
 };
 
+bool EnvFlag(const wchar_t* name) {
+  wchar_t value[2]{};
+  return GetEnvironmentVariableW(name, value, 2) == 1 && value[0] == L'1';
+}
+
 void FirstPresent(IDXGISwapChain* swapChain) {
+  if (EnvFlag(contract::kCaptureEnv)) capture::Request();
   DXGI_SWAP_CHAIN_DESC desc{};
   swapChain->GetDesc(&desc);
   spdlog::info("{}: {}x{} format {} buffers {} swap effect {} windowed {} flags 0x{:X}", contract::kFirstPresent,
@@ -99,23 +133,117 @@ void FirstPresent(IDXGISwapChain* swapChain) {
   ngx::Init(device.Get());
 }
 
-void OnPresent(IDXGISwapChain* swapChain, UINT flags) {
-  if (flags & DXGI_PRESENT_TEST) return;
+// A frame: the outermost Present that shows something (DXGI_PRESENT_TEST only asks whether it could).
+bool IsFrame(const PresentScope& scope, UINT flags) { return scope.outermost() && (flags & DXGI_PRESENT_TEST) == 0; }
+
+void BeforeFrame(IDXGISwapChain* swapChain) {
+  capture::BeforePresent();
   std::call_once(g_firstPresent, FirstPresent, swapChain);
   overlay::OnPresent(swapChain);
 }
 
 HRESULT STDMETHODCALLTYPE PresentDetour(IDXGISwapChain* self, UINT syncInterval, UINT flags) {
   const PresentScope scope;
-  if (scope.outermost()) OnPresent(self, flags);
-  return g_present.original(self, syncInterval, flags);
+  if (!IsFrame(scope, flags)) return g_present.original(self, syncInterval, flags);
+  BeforeFrame(self);
+  const HRESULT hr = g_present.original(self, syncInterval, flags);
+  capture::AfterPresent(self);
+  return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Present1Detour(IDXGISwapChain1* self, UINT syncInterval, UINT flags,
                                          const DXGI_PRESENT_PARAMETERS* parameters) {
   const PresentScope scope;
-  if (scope.outermost()) OnPresent(self, flags);
-  return g_present1.original(self, syncInterval, flags, parameters);
+  if (!IsFrame(scope, flags)) return g_present1.original(self, syncInterval, flags, parameters);
+  BeforeFrame(self);
+  const HRESULT hr = g_present1.original(self, syncInterval, flags, parameters);
+  capture::AfterPresent(self);
+  return hr;
+}
+
+template <class Shader, Hooked<CreateShaderFn<Shader>>& slot, capture::Stage stage>
+HRESULT STDMETHODCALLTYPE CreateShaderDetour(ID3D11Device* self, const void* bytecode, SIZE_T length,
+                                             ID3D11ClassLinkage* linkage, Shader** shader) {
+  const HRESULT hr = slot.original(self, bytecode, length, linkage, shader);
+  if (SUCCEEDED(hr) && bytecode != nullptr && shader != nullptr && *shader != nullptr) {
+    capture::OnShaderCreated(stage, bytecode, length, *shader);
+  }
+  return hr;
+}
+
+// The draw hooks only look at the capture flag; the frame's work goes through untouched.
+constexpr UINT kFullscreenVertices = 6;  // a full-screen triangle, or a quad as a strip or a list
+constexpr char kDrawInstancedIndirect[] = "DrawInstancedIndirect";
+constexpr char kDrawIndexedInstancedIndirect[] = "DrawIndexedInstancedIndirect";
+constexpr char kDispatchIndirect[] = "DispatchIndirect";
+
+void STDMETHODCALLTYPE DrawDetour(ID3D11DeviceContext* self, UINT vertices, UINT start) {
+  if (capture::Active()) {
+    capture::Record(self, {.name = "Draw", .kind = capture::Kind::Draw, .args = {vertices, start}, .argc = 2,
+                           .fullscreen = vertices <= kFullscreenVertices});
+  }
+  g_draw.original(self, vertices, start);
+}
+
+void STDMETHODCALLTYPE DrawIndexedDetour(ID3D11DeviceContext* self, UINT indices, UINT start, INT base) {
+  if (capture::Active()) {
+    capture::Record(self, {.name = "DrawIndexed", .kind = capture::Kind::Draw, .args = {indices, start, base}, .argc = 3});
+  }
+  g_drawIndexed.original(self, indices, start, base);
+}
+
+void STDMETHODCALLTYPE DrawInstancedDetour(ID3D11DeviceContext* self, UINT vertices, UINT instances, UINT start,
+                                           UINT startInstance) {
+  if (capture::Active()) {
+    capture::Record(self, {.name = "DrawInstanced", .kind = capture::Kind::Draw,
+                           .args = {vertices, instances, start, startInstance}, .argc = 4,
+                           .fullscreen = vertices <= kFullscreenVertices && instances == 1});
+  }
+  g_drawInstanced.original(self, vertices, instances, start, startInstance);
+}
+
+void STDMETHODCALLTYPE DrawIndexedInstancedDetour(ID3D11DeviceContext* self, UINT indices, UINT instances, UINT start,
+                                                  INT base, UINT startInstance) {
+  if (capture::Active()) {
+    capture::Record(self, {.name = "DrawIndexedInstanced", .kind = capture::Kind::Draw,
+                           .args = {indices, instances, start, base, startInstance}, .argc = 5});
+  }
+  g_drawIndexedInstanced.original(self, indices, instances, start, base, startInstance);
+}
+
+template <Hooked<IndirectFn>& slot, const char* name, capture::Kind kind>
+void STDMETHODCALLTYPE IndirectDetour(ID3D11DeviceContext* self, ID3D11Buffer* arguments, UINT offset) {
+  if (capture::Active()) capture::Record(self, {.name = name, .kind = kind, .args = {offset}, .argc = 1});
+  slot.original(self, arguments, offset);
+}
+
+void STDMETHODCALLTYPE DispatchDetour(ID3D11DeviceContext* self, UINT x, UINT y, UINT z) {
+  if (capture::Active()) {
+    capture::Record(self, {.name = "Dispatch", .kind = capture::Kind::Dispatch, .args = {x, y, z}, .argc = 3});
+  }
+  g_dispatch.original(self, x, y, z);
+}
+
+void STDMETHODCALLTYPE CopyResourceDetour(ID3D11DeviceContext* self, ID3D11Resource* dst, ID3D11Resource* src) {
+  if (capture::Active()) {
+    capture::Record(self, {.name = "CopyResource", .kind = capture::Kind::Copy, .dst = dst, .src = src});
+  }
+  g_copyResource.original(self, dst, src);
+}
+
+void STDMETHODCALLTYPE CopySubresourceRegionDetour(ID3D11DeviceContext* self, ID3D11Resource* dst, UINT dstSubresource,
+                                                   UINT x, UINT y, UINT z, ID3D11Resource* src, UINT srcSubresource,
+                                                   const D3D11_BOX* box) {
+  if (capture::Active()) {
+    capture::Record(self, {.name = "CopySubresourceRegion", .kind = capture::Kind::Copy,
+                           .args = {dstSubresource, x, y, z, srcSubresource}, .argc = 5, .dst = dst, .src = src});
+  }
+  g_copySubresourceRegion.original(self, dst, dstSubresource, x, y, z, src, srcSubresource, box);
+}
+
+void STDMETHODCALLTYPE ExecuteCommandListDetour(ID3D11DeviceContext* self, ID3D11CommandList* list, BOOL restore) {
+  if (capture::Active()) capture::Record(self, {.name = "ExecuteCommandList", .kind = capture::Kind::Execute});
+  g_executeCommandList.original(self, list, restore);
 }
 
 // While the menu has input, keyboard and mouse read as idle to the game. Joysticks and wheels pass untouched: a zeroed
@@ -157,9 +285,47 @@ HRESULT STDMETHODCALLTYPE GetDeviceDataDetour(IDirectInputDevice8W* self, DWORD 
   return hr;
 }
 
-// Every DXGI swapchain shares one implementation of Present. Hooking it through a throwaway swapchain covers the game's
-// whether it already exists (the game loads dinput8.dll after bringing up its renderer) or comes later.
-void HookPresent() {
+// Every D3D11 device and immediate context, like every DXGI swapchain, shares one implementation of each method:
+// hooking them through throwaway objects covers the game's whether they already exist or come later.
+void HookDevice(ID3D11Device* device) {
+  Hook(g_createVertexShader, VtableEntry(device, kSlotD3DDeviceCreateVertexShader),
+       &CreateShaderDetour<ID3D11VertexShader, g_createVertexShader, capture::Stage::Vertex>,
+       "ID3D11Device::CreateVertexShader");
+  Hook(g_createPixelShader, VtableEntry(device, kSlotD3DDeviceCreatePixelShader),
+       &CreateShaderDetour<ID3D11PixelShader, g_createPixelShader, capture::Stage::Pixel>,
+       "ID3D11Device::CreatePixelShader");
+  Hook(g_createComputeShader, VtableEntry(device, kSlotD3DDeviceCreateComputeShader),
+       &CreateShaderDetour<ID3D11ComputeShader, g_createComputeShader, capture::Stage::Compute>,
+       "ID3D11Device::CreateComputeShader");
+  ComPtr<ID3D11DeviceContext> context;
+  device->GetImmediateContext(&context);
+  void* const immediate = context.Get();
+  Hook(g_draw, VtableEntry(immediate, kSlotD3DContextDraw), &DrawDetour, "ID3D11DeviceContext::Draw");
+  Hook(g_drawIndexed, VtableEntry(immediate, kSlotD3DContextDrawIndexed), &DrawIndexedDetour,
+       "ID3D11DeviceContext::DrawIndexed");
+  Hook(g_drawInstanced, VtableEntry(immediate, kSlotD3DContextDrawInstanced), &DrawInstancedDetour,
+       "ID3D11DeviceContext::DrawInstanced");
+  Hook(g_drawIndexedInstanced, VtableEntry(immediate, kSlotD3DContextDrawIndexedInstanced), &DrawIndexedInstancedDetour,
+       "ID3D11DeviceContext::DrawIndexedInstanced");
+  Hook(g_drawInstancedIndirect, VtableEntry(immediate, kSlotD3DContextDrawInstancedIndirect),
+       &IndirectDetour<g_drawInstancedIndirect, kDrawInstancedIndirect, capture::Kind::Draw>,
+       "ID3D11DeviceContext::DrawInstancedIndirect");
+  Hook(g_drawIndexedInstancedIndirect, VtableEntry(immediate, kSlotD3DContextDrawIndexedInstancedIndirect),
+       &IndirectDetour<g_drawIndexedInstancedIndirect, kDrawIndexedInstancedIndirect, capture::Kind::Draw>,
+       "ID3D11DeviceContext::DrawIndexedInstancedIndirect");
+  Hook(g_dispatch, VtableEntry(immediate, kSlotD3DContextDispatch), &DispatchDetour, "ID3D11DeviceContext::Dispatch");
+  Hook(g_dispatchIndirect, VtableEntry(immediate, kSlotD3DContextDispatchIndirect),
+       &IndirectDetour<g_dispatchIndirect, kDispatchIndirect, capture::Kind::Dispatch>,
+       "ID3D11DeviceContext::DispatchIndirect");
+  Hook(g_copyResource, VtableEntry(immediate, kSlotD3DContextCopyResource), &CopyResourceDetour,
+       "ID3D11DeviceContext::CopyResource");
+  Hook(g_copySubresourceRegion, VtableEntry(immediate, kSlotD3DContextCopySubresourceRegion), &CopySubresourceRegionDetour,
+       "ID3D11DeviceContext::CopySubresourceRegion");
+  Hook(g_executeCommandList, VtableEntry(immediate, kSlotD3DContextExecuteCommandList), &ExecuteCommandListDetour,
+       "ID3D11DeviceContext::ExecuteCommandList");
+}
+
+void HookGraphics() {
   WNDCLASSEXW windowClass{};
   windowClass.cbSize = sizeof(windowClass);
   windowClass.lpfnWndProc = DefWindowProcW;
@@ -187,6 +353,7 @@ void HookPresent() {
                                                                        D3D11_SDK_VERSION, &desc, &swapChain, &device, nullptr,
                                                                        nullptr);
   if (SUCCEEDED(hr)) {
+    HookDevice(device.Get());
     Hook(g_present, VtableEntry(swapChain.Get(), kSlotSwapChainPresent), &PresentDetour, "IDXGISwapChain::Present");
     ComPtr<IDXGISwapChain1> swapChain1;
     if (SUCCEEDED(swapChain.As(&swapChain1))) {
@@ -237,7 +404,8 @@ void HookDirectInput() {
 }
 
 DWORD WINAPI InstallThread(void*) {
-  HookPresent();
+  capture::SetDumpShaders(LoadSettings().dumpShaders);
+  HookGraphics();
   HookDirectInput();
   return 0;
 }

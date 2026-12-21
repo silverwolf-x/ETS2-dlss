@@ -12,7 +12,7 @@ namespace ets2dlss {
 namespace {
 
 // The Win32 profile API: no parser to ship, and the file stays hand-editable.
-constexpr wchar_t kSection[] = L"ets2dlss";
+constexpr const wchar_t* kSection = contract::kSettingsSection;
 
 std::wstring SettingsPath() { return (DataDir() / contract::kSettingsFileName).wstring(); }
 
@@ -42,6 +42,7 @@ Settings LoadSettings() {
       std::ranges::any_of(kPresets, [preset](const Preset& known) { return known.value == preset; }) ? preset : defaults.preset;
   const int key = ReadInt(path, L"MenuKey", defaults.menuKey);
   settings.menuKey = key > 0 && key < 256 ? key : defaults.menuKey;
+  settings.dumpShaders = ReadInt(path, contract::kDumpShadersKey, defaults.dumpShaders ? 1 : 0) != 0;
   return settings;
 }
 
@@ -51,6 +52,7 @@ void SaveSettings(const Settings& settings) {
   WriteInt(path, L"Mode", static_cast<int>(settings.mode));
   WriteInt(path, L"Preset", settings.preset);
   WriteInt(path, L"MenuKey", settings.menuKey);
+  WriteInt(path, contract::kDumpShadersKey, settings.dumpShaders ? 1 : 0);
 }
 
 }  // namespace ets2dlss

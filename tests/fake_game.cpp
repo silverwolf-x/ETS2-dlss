@@ -1,25 +1,29 @@
-// Stand-in for eurotrucks2.exe, in the game's order: the renderer comes up and presents first, and only later is
-// dinput8.dll (the proxy, found in the exe folder) loaded at runtime for keyboard and mouse. The proxy must still hook
-// the swapchain that already exists, draw its menu (opened through the debug environment variable, as CI has no key to
-// press), and leave ResizeBuffers working while the menu is up.
+// Stand-in for eurotrucks2.exe. The renderer comes up and presents first; dinput8.dll (the proxy, found in the exe
+// folder) is loaded at runtime. The proxy must still hook the swapchain that already exists, see the shaders created
+// after it, capture a frame, draw its menu (CI has no key to press, so environment variables open the menu and ask for
+// the capture) and leave ResizeBuffers working while the menu is up.
 //   fake_game.exe        WARP device (CI)
 //   fake_game.exe --hw   high-performance GPU; with nvngx_dlss.dll next to it, the log should show DLSS-SR available=1
 #define DIRECTINPUT_VERSION 0x0800
 #include <windows.h>
 
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <dinput.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -34,6 +38,19 @@ namespace {
 
 constexpr float kClear[4] = {0.1f, 0.2f, 0.3f, 1.0f};
 constexpr int kClearBytes[3] = {26, 51, 77};  // kClear as UNORM8, give or take rounding
+// In the pixel shader's slot 0: the capture must dump these for the full-screen draw.
+constexpr float kConstants[4] = {1.5f, -0.25f, 42.0f, 7.0f};
+constexpr char kConstantsText[] = "1.5 -0.25 42 7";
+
+// A full-screen triangle in the clear colour: the frame has a draw to capture, and the menu checks still find the clear
+// colour wherever the menu is not.
+constexpr char kShaderSource[] = R"(
+float4 vs_main(uint id : SV_VertexID) : SV_Position {
+  float2 uv = float2((id << 1) & 2, id & 2);
+  return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 ps_main() : SV_Target { return float4(0.1, 0.2, 0.3, 1); }
+)";
 
 int Fail(const char* what, HRESULT hr = S_OK) {
   std::fprintf(stderr, "FAIL: %s (hr=0x%08lX)\n", what, static_cast<unsigned long>(hr));
@@ -46,12 +63,16 @@ std::filesystem::path ExeDir() {
   return std::filesystem::path(buffer).parent_path();
 }
 
-std::string ReadLog() {
-  std::ifstream file(ExeDir() / contract::kDataDirName / contract::kLogFileName, std::ios::binary);
+std::filesystem::path DataDir() { return ExeDir() / contract::kDataDirName; }
+
+std::string ReadFile(const std::filesystem::path& path) {
+  std::ifstream file(path, std::ios::binary);
   std::stringstream contents;
   contents << file.rdbuf();
   return contents.str();
 }
+
+std::string ReadLog() { return ReadFile(DataDir() / contract::kLogFileName); }
 
 ComPtr<IDXGIAdapter1> HighPerformanceAdapter() {
   ComPtr<IDXGIFactory6> factory;
@@ -66,6 +87,9 @@ struct Game {
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> context;
   ComPtr<IDXGISwapChain> swapChain;
+  ComPtr<ID3D11VertexShader> vertexShader;
+  ComPtr<ID3D11PixelShader> pixelShader;
+  ComPtr<ID3D11Buffer> constants;
 
   HRESULT Frame() {
     ComPtr<ID3D11Texture2D> backBuffer;
@@ -74,6 +98,19 @@ struct Game {
     if (SUCCEEDED(hr)) hr = device->CreateRenderTargetView(backBuffer.Get(), nullptr, &view);
     if (FAILED(hr)) return hr;
     context->ClearRenderTargetView(view.Get(), kClear);
+    if (pixelShader) {
+      D3D11_TEXTURE2D_DESC desc{};
+      backBuffer->GetDesc(&desc);
+      const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0.0f, 1.0f};
+      context->OMSetRenderTargets(1, view.GetAddressOf(), nullptr);
+      context->RSSetViewports(1, &viewport);
+      context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      context->VSSetShader(vertexShader.Get(), nullptr, 0);
+      context->PSSetShader(pixelShader.Get(), nullptr, 0);
+      context->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
+      context->Draw(3, 0);
+      context->OMSetRenderTargets(0, nullptr, nullptr);
+    }
     return swapChain->Present(0, 0);
   }
 
@@ -105,6 +142,92 @@ struct Game {
     return rgba;
   }
 };
+
+HRESULT Compile(const char* entry, const char* target, ComPtr<ID3DBlob>& blob) {
+  ComPtr<ID3DBlob> errors;
+  const HRESULT hr = D3DCompile(kShaderSource, sizeof(kShaderSource) - 1, "fake_game", nullptr, nullptr, entry, target, 0,
+                                0, &blob, &errors);
+  if (FAILED(hr) && errors) std::fprintf(stderr, "%s\n", static_cast<const char*>(errors->GetBufferPointer()));
+  return hr;
+}
+
+// The name the proxy gives a shader: the first 8 bytes of the checksum that follows "DXBC".
+std::string Fingerprint(ID3DBlob* blob) {
+  std::uint64_t hash = 0;
+  std::memcpy(&hash, static_cast<const std::byte*>(blob->GetBufferPointer()) + 4, sizeof(hash));
+  return std::format("{:016x}", hash);
+}
+
+HRESULT CreatePipeline(Game& game, std::string& pixelShaderName) {
+  ComPtr<ID3DBlob> vertexCode;
+  ComPtr<ID3DBlob> pixelCode;
+  HRESULT hr = Compile("vs_main", "vs_5_0", vertexCode);
+  if (SUCCEEDED(hr)) hr = Compile("ps_main", "ps_5_0", pixelCode);
+  if (SUCCEEDED(hr)) {
+    hr = game.device->CreateVertexShader(vertexCode->GetBufferPointer(), vertexCode->GetBufferSize(), nullptr,
+                                         &game.vertexShader);
+  }
+  if (SUCCEEDED(hr)) {
+    hr = game.device->CreatePixelShader(pixelCode->GetBufferPointer(), pixelCode->GetBufferSize(), nullptr,
+                                        &game.pixelShader);
+  }
+  if (FAILED(hr)) return hr;
+  pixelShaderName = Fingerprint(pixelCode.Get());
+  D3D11_BUFFER_DESC desc{};
+  desc.ByteWidth = sizeof(kConstants);
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+  const D3D11_SUBRESOURCE_DATA data{kConstants, 0, 0};
+  return game.device->CreateBuffer(&desc, &data, &game.constants);
+}
+
+// Polls the proxy's log until every marker is in it, presenting a frame each time round if given a game. On timeout,
+// prints what is missing and the log.
+bool WaitForLog(std::span<const std::string> markers, Game* game) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  for (;;) {
+    if (game != nullptr) {
+      if (const HRESULT hr = game->Frame(); FAILED(hr)) {
+        Fail("Present after the proxy loaded", hr);
+        return false;
+      }
+    }
+    const std::string log = ReadLog();
+    bool complete = true;
+    for (const std::string& marker : markers) complete = complete && log.find(marker) != std::string::npos;
+    if (complete) return true;
+    if (std::chrono::steady_clock::now() > deadline) {
+      for (const std::string& marker : markers) {
+        if (log.find(marker) == std::string::npos) std::fprintf(stderr, "FAIL: log lacks '%s'\n", marker.c_str());
+      }
+      std::printf("--- log ---\n%s\n", log.c_str());
+      return false;
+    }
+    Sleep(10);
+  }
+}
+
+int CheckCapture(const std::string& pixelShader) {
+  std::filesystem::path path;
+  std::error_code ignored;
+  for (const auto& entry : std::filesystem::directory_iterator(DataDir() / contract::kCapturesDirName, ignored)) {
+    path = entry.path();
+  }
+  if (path.empty()) return Fail("no capture file");
+  const std::string capture = ReadFile(path);
+  std::printf("--- capture ---\n%s\n", capture.c_str());
+  int failures = 0;
+  const std::string expected[] = {"Draw(3,0) ", "ps=" + pixelShader, kConstantsText, pixelShader + ".ps asm"};
+  for (const std::string& text : expected) {
+    if (capture.find(text) == std::string::npos) {
+      std::fprintf(stderr, "FAIL: capture lacks '%s'\n", text.c_str());
+      ++failures;
+    }
+  }
+  const std::string listing = ReadFile(DataDir() / contract::kShadersDirName / (pixelShader + ".ps.asm"));
+  if (listing.find("ps_5_0") == std::string::npos) failures += Fail("no ps_5_0 disassembly of the captured shader");
+  return failures;
+}
 
 bool DiffersFromClear(const std::array<std::uint8_t, 4>& rgba, int tolerance) {
   for (int c = 0; c < 3; ++c) {
@@ -173,12 +296,19 @@ int wmain(int argc, wchar_t** argv) {
     if (FAILED(hr = game.Frame())) return Fail("Present before the proxy loads", hr);
   }
 
+  // A clean data directory, so nothing from an earlier run satisfies the checks, with shader dumping switched on.
+  std::error_code ignored;
+  std::filesystem::remove_all(DataDir(), ignored);
+  std::filesystem::create_directories(DataDir(), ignored);
+  WritePrivateProfileStringW(contract::kSettingsSection, contract::kDumpShadersKey, L"1",
+                             (DataDir() / contract::kSettingsFileName).c_str());
   SetEnvironmentVariableW(contract::kOpenMenuEnv, L"1");
+  SetEnvironmentVariableW(contract::kCaptureEnv, L"1");
+
   HMODULE proxy = LoadLibraryW(L"dinput8.dll");
   if (proxy == nullptr) return Fail("LoadLibraryW(dinput8.dll)", HRESULT_FROM_WIN32(GetLastError()));
   wchar_t proxyPath[MAX_PATH]{};
   GetModuleFileNameW(proxy, proxyPath, MAX_PATH);
-  std::error_code ignored;
   if (!std::filesystem::equivalent(proxyPath, ExeDir() / L"dinput8.dll", ignored)) {
     return Fail("dinput8.dll did not come from the exe folder");
   }
@@ -193,37 +323,29 @@ int wmain(int argc, wchar_t** argv) {
     return Fail("DirectInput keyboard through the proxy", hr);
   }
 
-  // The proxy hooks from its own thread: keep presenting until every milestone is in its log.
-  const std::string expected[] = {
+  // The proxy hooks from its own thread. Shaders made once its hooks are in must be seen, though the device is older.
+  const std::string hooks[] = {
       std::string(contract::kHooked) + " IDXGISwapChain::Present ",
+      std::string(contract::kHooked) + " ID3D11Device::CreatePixelShader ",
+      std::string(contract::kHooked) + " ID3D11DeviceContext::Draw ",
       std::string(contract::kHooked) + " IDirectInputDevice8W::GetDeviceState ",
       std::string(contract::kHooked) + " IDirectInputDevice8W::GetDeviceData ",
+  };
+  if (!WaitForLog(hooks, nullptr)) return 1;
+  std::string pixelShader;
+  if (FAILED(hr = CreatePipeline(game, pixelShader))) return Fail("shaders and constants for the full-screen draw", hr);
+
+  const std::string milestones[] = {
       contract::kFirstPresent,
       contract::kNgxInit,
       contract::kOverlayDrawn,
       // The default key, named as the footer shows it ("Num 0" once, from a scan code without its extended bit).
       std::string(contract::kMenuKey) + " Insert (45)",
+      contract::kCaptureWritten,
   };
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-  for (;;) {
-    if (FAILED(hr = game.Frame())) return Fail("Present after the proxy loaded", hr);
-    const std::string log = ReadLog();
-    int missing = 0;
-    for (const std::string& marker : expected) {
-      if (log.find(marker) == std::string::npos) ++missing;
-    }
-    if (missing == 0) break;
-    if (std::chrono::steady_clock::now() > deadline) {
-      for (const std::string& marker : expected) {
-        if (log.find(marker) == std::string::npos) std::fprintf(stderr, "FAIL: log lacks '%s'\n", marker.c_str());
-      }
-      std::printf("--- log ---\n%s\n", log.c_str());
-      return 1;
-    }
-    Sleep(10);
-  }
+  if (!WaitForLog(milestones, &game)) return 1;
 
-  int failures = 0;
+  int failures = CheckCapture(pixelShader);
   if (!MenuVisible(game, 640, 360)) failures += Fail("menu not on the back buffer");
   // Like the game on a mode change: the proxy must hold no reference to the back buffer.
   game.context->ClearState();
