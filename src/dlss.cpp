@@ -28,6 +28,7 @@
 #include "contract.h"
 #include "ngx.h"
 #include "settings.h"
+#include "state_guard.h"
 
 namespace ets2dlss::dlss {
 namespace {
@@ -132,7 +133,6 @@ std::atomic<unsigned> g_skip{0};
 struct Pipeline {
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext1> context;
-  ComPtr<ID3DDeviceContextState> state;  // ours: one swap brings the game's whole state back
   ComPtr<ID3D11ComputeShader> inputs;
   ComPtr<ID3D11PixelShader> resolve;
   bool broken = false;
@@ -243,20 +243,13 @@ bool CreatePipeline(ID3D11DeviceContext* context) {
   ngx::ReleaseFeature();
   g = {};
   g.device = device;
-  ComPtr<ID3D11Device1> device1;
   ComPtr<ID3DBlob> inputs;
   ComPtr<ID3DBlob> resolve;
-  const D3D_FEATURE_LEVEL level = device->GetFeatureLevel();
-  const UINT flags = (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) != 0
-                         ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED
-                         : 0;
-  g.broken = !(SUCCEEDED(device.As(&device1)) && SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&g.context))) &&
+  g.broken = !(SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&g.context))) &&
                Compile(kInputsSource, sizeof(kInputsSource) - 1, "cs_5_0", inputs) &&
                Compile(kResolveSource, sizeof(kResolveSource) - 1, "ps_5_0", resolve) &&
                SUCCEEDED(device->CreateComputeShader(inputs->GetBufferPointer(), inputs->GetBufferSize(), nullptr, &g.inputs)) &&
-               SUCCEEDED(device->CreatePixelShader(resolve->GetBufferPointer(), resolve->GetBufferSize(), nullptr, &g.resolve)) &&
-               SUCCEEDED(device1->CreateDeviceContextState(flags, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device1),
-                                                           nullptr, &g.state)));
+               SUCCEEDED(device->CreatePixelShader(resolve->GetBufferPointer(), resolve->GetBufferSize(), nullptr, &g.resolve)));
   if (g.broken) {
     spdlog::error("{}: failed", contract::kDlssPipeline);
     return false;
@@ -300,7 +293,7 @@ bool CreateTargets(ngx::Size size, DXGI_FORMAT colorFormat) {
 }
 
 // The TAA pass, with the game's state as it set it up for its own shader.
-bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw, ID3D11PixelShader* taa) {
+bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw) {
   // The settings arrive with the first Present; a TAA pass drawn before that is the game's, with nothing to report.
   if (!g_applied.load(std::memory_order_acquire)) return false;
   if (!g_enabled.load(std::memory_order_relaxed)) {
@@ -355,8 +348,10 @@ bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw, ID3D11PixelS
   colorView->GetResource(&color);
   const unsigned skip = g_skip.load(std::memory_order_relaxed);
   const float sign = g_invertJitter.load(std::memory_order_relaxed) ? -1.0f : 1.0f;
-  ComPtr<ID3DDeviceContextState> gameState;
-  g.context->SwapDeviceContextState(g.state.Get(), &gameState);
+  // Everything below runs on the game's own state: saved here, and put back after our dispatch, after NGX and after
+  // the resolve draw, so neither our bindings nor NGX's reach anything else, and the game's TAA state is whole for the
+  // resolve.
+  StateGuard saved(g.context.Get());
   if ((skip & kSkipInputs) == 0) {
     g.context->CSSetConstantBuffers1(0, 1, constants.GetAddressOf(), &first, &count);
     ID3D11ShaderResourceView* const viewZ = g_viewZ.Get();
@@ -365,8 +360,7 @@ bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw, ID3D11PixelS
     context->CSSetUnorderedAccessViews(0, 2, targets, nullptr);
     context->CSSetShader(g.inputs.Get(), nullptr, 0);
     context->Dispatch((size.width + kGroupSize - 1) / kGroupSize, (size.height + kGroupSize - 1) / kGroupSize, 1);
-    ID3D11UnorderedAccessView* const noTargets[2]{};
-    context->CSSetUnorderedAccessViews(0, 2, noTargets, nullptr);
+    saved.Restore();
   }
   const bool evaluated = (skip & kSkipNgx) != 0 ||
                          ngx::Evaluate(context, {.color = color.Get(),
@@ -378,8 +372,7 @@ bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw, ID3D11PixelS
                                                  .jitterY = sign * jitterY,
                                                  .reset = g_resolvedFrame + 1 != g_taaFrame,
                                                  .preset = g_preset.load(std::memory_order_relaxed)});
-  context->ClearState();  // ours: no game resource stays referenced from it
-  g.context->SwapDeviceContextState(gameState.Get(), nullptr);
+  saved.Restore();
   if (!evaluated) return Fallback("DLSS 运行失败，见日志");
   ++g_evaluations;
   Heartbeat(context);
@@ -388,15 +381,10 @@ bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw, ID3D11PixelS
     return false;
   }
 
-  ComPtr<ID3D11ShaderResourceView> slot;
-  context->PSGetShaderResources(kOutputSlot, 1, &slot);
   ID3D11ShaderResourceView* const output = g.outputView.Get();
   context->PSSetShaderResources(kOutputSlot, 1, &output);
   context->PSSetShader(g.resolve.Get(), nullptr, 0);
-  draw(context, 3, start);
-  context->PSSetShader(taa, nullptr, 0);
-  context->PSSetShaderResources(kOutputSlot, 1, slot.GetAddressOf());
-
+  draw(context, 3, start);  // the guard puts the game's state back on the way out
   g_resolvedFrame = g_taaFrame;
   if (!g_active) {
     g_active = true;
@@ -445,7 +433,7 @@ bool Draw(ID3D11DeviceContext* context, unsigned vertices, unsigned start, DrawF
     context->PSGetShaderResources(kViewZSlot, 1, &g_viewZ);
     return false;
   }
-  const bool resolved = Resolve(context, start, draw, taa);
+  const bool resolved = Resolve(context, start, draw);
   g_viewZ.Reset();
   return resolved;
 }
