@@ -1,0 +1,74 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@main
+
+      # Caches the xmake install, installed packages and compiled objects across runs.
+      - uses: xmake-io/github-action-setup-xmake@master
+        with:
+          xmake-version: latest
+          actions-cache-folder: .xmake-cache
+          package-cache: true
+          build-cache: true
+
+      - name: Build and test
+        shell: bash
+        run: |
+          xmake g --theme=plain
+          xmake -y
+          xmake test
+
+      - uses: actions/upload-artifact@main
+        if: always()
+        with:
+          name: ets2dlss-${{ github.sha }}
+          path: |
+            build/windows/x64/releasedbg/dinput8.dll
+            build/windows/x64/releasedbg/dinput8.pdb
+            build/windows/x64/releasedbg/fake_game.exe
+            build/windows/x64/releasedbg/ets2dlss/
+          if-no-files-found: warn
+
+  # Conventional Commits 1.0.0 (config-conventional rules).
+  commitlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@main
+        with:
+          fetch-depth: 0
+      - uses: wagoid/commitlint-github-action@master
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, commitlint]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@main
+        with:
+          name: ets2dlss-${{ github.sha }}
+          path: dist
+      - uses: softprops/action-gh-release@master
+        with:
+          files: |
+            dist/dinput8.dll
+            dist/dinput8.pdb
+          generate_release_notes: true
