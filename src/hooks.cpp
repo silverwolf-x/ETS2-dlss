@@ -257,10 +257,30 @@ BYTE CapturedType(IDirectInputDevice8W* device) {
   return type == DI8DEVTYPE_KEYBOARD || type == DI8DEVTYPE_MOUSE ? type : 0;
 }
 
+// The menu's cursor moves with the game's mouse: the system cursor is pinned (see overlay.h).
+void ForwardMouse(const DIDEVICEOBJECTDATA& event) {
+  if (event.dwOfs == DIMOFS_X) {
+    overlay::AddMouseMotion(static_cast<LONG>(event.dwData), 0);
+  } else if (event.dwOfs == DIMOFS_Y) {
+    overlay::AddMouseMotion(0, static_cast<LONG>(event.dwData));
+  } else if (event.dwOfs == DIMOFS_BUTTON0 || event.dwOfs == DIMOFS_BUTTON1) {
+    overlay::SetMouseButton(event.dwOfs - DIMOFS_BUTTON0, (event.dwData & 0x80) != 0);
+  }
+}
+
 template <Hooked<GetDeviceStateFn>& slot>
 HRESULT STDMETHODCALLTYPE GetDeviceStateDetour(IDirectInputDevice8W* self, DWORD size, void* data) {
   const HRESULT hr = slot.original(self, size, data);
-  if (SUCCEEDED(hr) && data != nullptr && CapturedType(self) != 0) std::memset(data, 0, size);
+  if (FAILED(hr) || data == nullptr) return hr;
+  const BYTE type = CapturedType(self);
+  if (type == 0) return hr;
+  if (type == DI8DEVTYPE_MOUSE && size >= sizeof(DIMOUSESTATE)) {
+    const auto* mouse = static_cast<const DIMOUSESTATE*>(data);
+    overlay::AddMouseMotion(mouse->lX, mouse->lY);
+    overlay::SetMouseButton(0, (mouse->rgbButtons[0] & 0x80) != 0);
+    overlay::SetMouseButton(1, (mouse->rgbButtons[1] & 0x80) != 0);
+  }
+  std::memset(data, 0, size);
   return hr;
 }
 
@@ -276,6 +296,7 @@ HRESULT STDMETHODCALLTYPE GetDeviceDataDetour(IDirectInputDevice8W* self, DWORD 
   DWORD kept = 0;
   for (DWORD i = 0; i < *count; ++i) {
     const auto* event = reinterpret_cast<const DIDEVICEOBJECTDATA*>(bytes + std::size_t{i} * eventSize);
+    if (type == DI8DEVTYPE_MOUSE && (flags & DIGDD_PEEK) == 0) ForwardMouse(*event);  // a peek comes back next call
     const bool release = (event->dwData & 0x80) == 0 && (type == DI8DEVTYPE_KEYBOARD || event->dwOfs >= DIMOFS_BUTTON0);
     if (!release) continue;
     if (kept != i) std::memmove(bytes + std::size_t{kept} * eventSize, event, eventSize);

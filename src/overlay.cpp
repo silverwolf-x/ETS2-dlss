@@ -62,6 +62,8 @@ struct State {
   bool focused = false;
   std::array<bool, std::size(kNavKeys)> navDown{};
   std::array<bool, std::size(kMouseButtons)> buttonsDown{};
+  ImVec2 cursor{};               // in back buffer pixels
+  bool cursorFromMouse = false;  // the DirectInput mouse has moved since the menu opened
   LONGLONG lastFrame = 0;
   double frameMs = 0.0;
   bool drawnLogged = false;
@@ -72,6 +74,12 @@ State& g = *new State();
 std::atomic<bool> g_open{false};
 // From closing the menu until its key is released: the game must not see that press either.
 std::atomic<bool> g_holdInput{false};
+// The DirectInput mouse, from whichever thread the game reads it on: motion summed until the next frame takes it, and per
+// button bit whether it is down and whether it went down since the last frame, so a click shorter than a frame counts.
+std::atomic<long> g_mouseDx{0};
+std::atomic<long> g_mouseDy{0};
+std::atomic<unsigned> g_mouseHeld{0};
+std::atomic<unsigned> g_mousePressed{0};
 
 bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
@@ -184,6 +192,11 @@ void SetOpen(bool open, IDXGISwapChain* swapChain) {
   if (open) {
     if (!InitImGui(swapChain)) return;
     g.lastFrame = 0;
+    g.cursorFromMouse = false;
+    g_mouseDx = 0;
+    g_mouseDy = 0;
+    g_mouseHeld = 0;
+    g_mousePressed = 0;
   } else {
     // ImGui gets a release for everything it saw pressed, so nothing is stuck down when the menu reopens.
     ImGuiIO& io = ImGui::GetIO();
@@ -208,16 +221,29 @@ void FeedInput(ImGuiIO& io) {
     io.AddFocusEvent(focused);
   }
   if (!focused) return;
-  POINT cursor{};
+  // ETS2 reads the mouse through DirectInput and puts the system cursor back in the middle of the window every frame, so
+  // once the DirectInput mouse moves, the menu's cursor follows it alone. Until then, or in a game that leaves the cursor
+  // alone, it follows the system cursor.
+  const long dx = g_mouseDx.exchange(0, std::memory_order_relaxed);
+  const long dy = g_mouseDy.exchange(0, std::memory_order_relaxed);
+  POINT system{};
   RECT client{};
-  if (GetCursorPos(&cursor) && ScreenToClient(g.window, &cursor) && GetClientRect(g.window, &client) && client.right > 0 &&
+  if (GetCursorPos(&system) && ScreenToClient(g.window, &system) && GetClientRect(g.window, &client) && client.right > 0 &&
       client.bottom > 0) {
     // The back buffer need not match the client area (DPI scaling, a fullscreen mode): map between the two.
-    io.AddMousePosEvent(static_cast<float>(cursor.x) * io.DisplaySize.x / static_cast<float>(client.right),
-                        static_cast<float>(cursor.y) * io.DisplaySize.y / static_cast<float>(client.bottom));
+    const float sx = io.DisplaySize.x / static_cast<float>(client.right);
+    const float sy = io.DisplaySize.y / static_cast<float>(client.bottom);
+    if (!g.cursorFromMouse) g.cursor = ImVec2(static_cast<float>(system.x) * sx, static_cast<float>(system.y) * sy);
+    if (dx != 0 || dy != 0) {
+      g.cursorFromMouse = true;
+      g.cursor = ImVec2(std::clamp(g.cursor.x + static_cast<float>(dx) * sx, 0.0f, io.DisplaySize.x - 1.0f),
+                        std::clamp(g.cursor.y + static_cast<float>(dy) * sy, 0.0f, io.DisplaySize.y - 1.0f));
+    }
+    io.AddMousePosEvent(g.cursor.x, g.cursor.y);
   }
+  const unsigned mouse = g_mouseHeld.load(std::memory_order_relaxed) | g_mousePressed.exchange(0, std::memory_order_relaxed);
   for (std::size_t i = 0; i < std::size(kMouseButtons); ++i) {
-    const bool down = KeyDown(kMouseButtons[i]);
+    const bool down = KeyDown(kMouseButtons[i]) || ((mouse >> i) & 1u) != 0;
     if (down != g.buttonsDown[i]) {
       g.buttonsDown[i] = down;
       io.AddMouseButtonEvent(static_cast<int>(i), down);
@@ -242,6 +268,8 @@ const char* PresetName(int value) {
 void DrawMenu(const DXGI_SWAP_CHAIN_DESC& desc) {
   ImGui::SetNextWindowPos(ImVec2(24.0f * g.scale, 24.0f * g.scale));
   ImGui::SetNextWindowBgAlpha(0.92f);
+  // A click outside every window leaves none focused, and keyboard navigation goes with it: the menu takes focus back.
+  if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow)) ImGui::SetNextWindowFocus();
   constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove |
                                       ImGuiWindowFlags_NoSavedSettings;
   if (ImGui::Begin("ETS2 DLSS " ETS2DLSS_VERSION, nullptr, kFlags)) {
@@ -386,5 +414,21 @@ void OnPresent(IDXGISwapChain* swapChain) {
 }
 
 bool CapturingInput() { return g_open.load(std::memory_order_relaxed) || g_holdInput.load(std::memory_order_relaxed); }
+
+void AddMouseMotion(long dx, long dy) {
+  if (dx != 0) g_mouseDx.fetch_add(dx, std::memory_order_relaxed);
+  if (dy != 0) g_mouseDy.fetch_add(dy, std::memory_order_relaxed);
+}
+
+void SetMouseButton(unsigned button, bool down) {
+  if (button >= std::size(kMouseButtons)) return;
+  const unsigned bit = 1u << button;
+  if (down) {
+    g_mouseHeld.fetch_or(bit, std::memory_order_relaxed);
+    g_mousePressed.fetch_or(bit, std::memory_order_relaxed);
+  } else {
+    g_mouseHeld.fetch_and(~bit, std::memory_order_relaxed);
+  }
+}
 
 }  // namespace ets2dlss::overlay
