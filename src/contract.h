@@ -24,6 +24,8 @@ inline constexpr char kMenuKey[] = "menu key";  // followed by the key's name an
 inline constexpr char kCaptureWritten[] = "capture written";
 // A vtable slot that pointed into another module (an overlay's code) when hooked; the hook went on the original.
 inline constexpr char kSlotRedirected[] = "vtable slot redirected";
+// A DirectInput device the game made through the proxy: "game device: keyboard (W), methods in dinput8.dll".
+inline constexpr char kGameDevice[] = "game device";
 // While the menu has input: a kind of game read it holds back, once each ("keyboard via GetDeviceState").
 inline constexpr char kInputRead[] = "input read";
 

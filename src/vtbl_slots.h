@@ -7,6 +7,7 @@ extern "C" {
 
 extern const unsigned kSlotSwapChainPresent;
 extern const unsigned kSlotSwapChain1Present1;
+extern const unsigned kSlotInputCreateDevice;
 extern const unsigned kSlotDeviceGetDeviceState;
 extern const unsigned kSlotDeviceGetDeviceData;
 

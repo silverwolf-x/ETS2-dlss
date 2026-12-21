@@ -13,7 +13,8 @@
 
 const unsigned kSlotSwapChainPresent = SLOT(IDXGISwapChainVtbl, Present);
 const unsigned kSlotSwapChain1Present1 = SLOT(IDXGISwapChain1Vtbl, Present1);
-/* IDirectInputDevice8A has the same layout. */
+/* IDirectInput8A and IDirectInputDevice8A have the same layouts. */
+const unsigned kSlotInputCreateDevice = SLOT(IDirectInput8WVtbl, CreateDevice);
 const unsigned kSlotDeviceGetDeviceState = SLOT(IDirectInputDevice8WVtbl, GetDeviceState);
 const unsigned kSlotDeviceGetDeviceData = SLOT(IDirectInputDevice8WVtbl, GetDeviceData);
 

@@ -14,7 +14,9 @@ eurotrucks2.exe / amtrucks.exe
  │ （game.log 里 19 s 的 [di8] 只是 DirectInput 初始化，不是 DLL 加载）
  ▼
 dinput8.dll（本项目，放在游戏目录）
- ├─ 导出：6 个全部转发到 System32\dinput8.dll（perfect-dll-proxy 生成，无桩代码）
+ ├─ 导出：5 个转发到 System32\dinput8.dll（perfect-dll-proxy 生成）；DirectInput8Create 是我们自己的，
+ │         调 System32 的同名函数后，在游戏拿到的对象上挂 IDirectInput8{W,A}::CreateDevice
+ │         → 游戏每建一个设备，就在它自己的虚表上挂 IDirectInputDevice8{W,A}::GetDeviceState / GetDeviceData
  ├─ DllMain：只开一个线程（加载器锁下不能建 D3D / DirectInput 对象）
  ├─ 线程：建一个 8×8 的 WARP 探针设备和交换链 → 取虚表 → MinHook 挂：
  │         IDXGISwapChain::Present / Present1
@@ -22,7 +24,7 @@ dinput8.dll（本项目，放在游戏目录）
  │         ID3D11DeviceContext 的 Draw* / Dispatch* / Copy* / ExecuteCommandList（只在抓帧时记录）
  │         所有 D3D11 设备、立即上下文、DXGI 交换链各自共用一份实现，
  │         所以游戏的对象不管早于还是晚于我们创建都能接管
- ├─ 线程：建一个探针键盘设备 → 挂 IDirectInputDevice8{W,A}::GetDeviceState / GetDeviceData，及 GetMessage/PeekMessage{W,A}
+ ├─ 线程：挂 user32 的 GetMessage/PeekMessage{W,A}
  ├─ 首次 Present：NGX 初始化（ProjectID + CUSTOM 引擎），记录 DLSS-SR 是否可用
  └─ 每次 Present：轮询菜单热键；菜单打开时用 Dear ImGui 画在后台缓冲上
 ```
@@ -47,8 +49,9 @@ dinput8.dll（本项目，放在游戏目录）
    - 菜单自己的输入用轮询，不子类化窗口。菜单打开时游戏收不到键鼠（ETS2 两条路都读）：
      DirectInput 读到的键盘、鼠标是空闲状态；窗口消息里的按下、字符、鼠标移动换成 WM_NULL。
      松开照常放行，Alt+F4 照常可用；方向盘和手柄不拦。
-   - 钩子打在函数所属模块自己的实现上。Steam 覆盖层在 ETS2 启动时会临时改 DirectInput 的虚表，
-     虚表项指到别的模块时，从该模块的文件里读出原值再挂；否则 Steam 改回虚表后钩子就失效了。
+   - DirectInput 只在游戏自己的对象上挂钩，不自建探针设备：ETS2 用 `LoadLibrary("dinput8.dll")` + `GetProcAddress`
+     取 DirectInput8Create，必经我们的导出。实测 Steam 覆盖层给别人建的设备是它自己的包装对象，
+     在探针上挂的钩子游戏根本不走。虚表项指到别的模块时，从虚表所属模块的文件里读出原值再挂。
    - 设置用 Win32 自带的 ini API 读写，不引入解析库。
 6. **分析渲染流程不靠 RenderDoc，抓帧做进 DLL 里。** 接管 TAA 时，DLL 每次启动都得自己认出 TAA 着色器，
    这一步本来就要在运行时完成，RenderDoc 只是开发时的捷径。所以识别和分析用的是同一套钩子：

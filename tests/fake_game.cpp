@@ -2,8 +2,9 @@
 // folder) is loaded at runtime. The proxy must still hook the swapchain that already exists, see the shaders created
 // after it, capture a frame, draw its menu (CI has no key to press, so environment variables open the menu and ask for
 // the capture) and leave ResizeBuffers working while the menu is up.
-// Like Steam's overlay while ETS2 starts, it points DirectInput's device methods elsewhere until the proxy has hooked
-// them, then puts them back: the proxy's hooks must still see the reads, and window messages must be held back too.
+// Like ETS2, it takes DirectInput8Create from the proxy by name. Like an overlay, it points DirectInput's device methods
+// elsewhere while the proxy hooks the game's keyboard, then puts them back: the proxy's hooks must still see the reads,
+// and window messages must be held back too.
 //   fake_game.exe        WARP device (CI)
 //   fake_game.exe --hw   high-performance GPU; with nvngx_dlss.dll next to it, the log should show DLSS-SR available=1
 #define DIRECTINPUT_VERSION 0x0800
@@ -386,16 +387,18 @@ int wmain(int argc, wchar_t** argv) {
       FAILED(hr = input->CreateDevice(GUID_SysKeyboard, &keyboard, nullptr))) {
     return Fail("DirectInput keyboard through the proxy", hr);
   }
-  HMODULE forwarded = nullptr;
+  HMODULE owner = nullptr;
   GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                     reinterpret_cast<LPCWSTR>(create), &forwarded);
-  if (forwarded != system) return Fail("the proxy forwards to a second DirectInput, so the overlay check would prove nothing");
+                     reinterpret_cast<LPCWSTR>(create), &owner);
+  if (owner != proxy) return Fail("DirectInput8Create is forwarded, so the proxy never sees the game's devices");
 
   // The proxy hooks from its own thread. Shaders made once its hooks are in must be seen, though the device is older.
   const std::string hooks[] = {
       std::string(contract::kHooked) + " IDXGISwapChain::Present ",
       std::string(contract::kHooked) + " ID3D11Device::CreatePixelShader ",
       std::string(contract::kHooked) + " ID3D11DeviceContext::Draw ",
+      std::string(contract::kGameDevice) + ": keyboard (W)",
+      std::string(contract::kHooked) + " IDirectInput8W::CreateDevice ",
       std::string(contract::kHooked) + " IDirectInputDevice8W::GetDeviceState ",
       std::string(contract::kHooked) + " IDirectInputDevice8W::GetDeviceData ",
       std::string(contract::kHooked) + " GetMessageW ",

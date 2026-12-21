@@ -34,6 +34,9 @@ using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, con
 // The A and W device interfaces share these two signatures: neither method takes a string.
 using GetDeviceStateFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*, DWORD, void*);
 using GetDeviceDataFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*, DWORD, DIDEVICEOBJECTDATA*, DWORD*, DWORD);
+using DirectInput8CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, void**, IUnknown*);
+// IDirectInput8A and W::CreateDevice, with the interface pointers as IUnknown: same ABI, one detour for both.
+using CreateDeviceFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, REFGUID, IUnknown**, IUnknown*);
 template <class Shader>
 using CreateShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, Shader**);
 using DrawFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
@@ -56,6 +59,8 @@ struct Hooked {
 
 Hooked<PresentFn> g_present;
 Hooked<Present1Fn> g_present1;
+Hooked<CreateDeviceFn> g_createDeviceW;
+Hooked<CreateDeviceFn> g_createDeviceA;
 Hooked<GetDeviceStateFn> g_getDeviceStateW;
 Hooked<GetDeviceStateFn> g_getDeviceStateA;
 Hooked<GetDeviceDataFn> g_getDeviceDataW;
@@ -135,8 +140,8 @@ std::uintptr_t StoredPointer(HMODULE module, std::uintptr_t rva) {
 }
 
 // A vtable slot, resolved to the function the vtable's own module put there. Another overlay can point the slot at its
-// own code for a while and put it back later (Steam's does so with DirectInput while ETS2 starts), and a hook placed on
-// that code then never runs. A slot pointing outside the vtable's module is read again from the module's file.
+// own code for a while and put it back later, and a hook placed on that code then never runs. A slot pointing outside
+// the vtable's module is read again from the module's file.
 void* VtableEntry(void* object, unsigned slot) {
   void* const* const vtable = *static_cast<void* const* const*>(object);
   void* const current = vtable[slot];
@@ -514,39 +519,68 @@ void HookGraphics() {
   UnregisterClassW(windowClass.lpszClassName, windowClass.hInstance);
 }
 
-void HookDirectInput() {
-  using CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, void**, IUnknown*);
-  // This DLL's own export forwards to System32's DirectInput8Create, so this reaches the module the game gets.
-  const auto create = reinterpret_cast<CreateFn>(GetProcAddress(Self(), "DirectInput8Create"));
-  if (create == nullptr) {
-    spdlog::error("DirectInput8Create not found; the game keeps keyboard and mouse while the menu is open");
-    return;
+// DirectInput is hooked on the objects the game itself gets. A device made here for the purpose can be another
+// overlay's wrapper (Steam's hands one out), whose methods the game's own devices never call.
+
+// Hooks a device's reads where its methods are, unless the other character set already hooked those very functions.
+template <Hooked<GetDeviceStateFn>& state, Hooked<GetDeviceDataFn>& data, Hooked<GetDeviceStateFn>& otherState,
+          Hooked<GetDeviceDataFn>& otherData>
+void HookReads(void* device, const char* stateName, const char* dataName) {
+  void* const stateTarget = VtableEntry(device, kSlotDeviceGetDeviceState);
+  void* const dataTarget = VtableEntry(device, kSlotDeviceGetDeviceData);
+  if (stateTarget != otherState.target) Hook(state, stateTarget, &GetDeviceStateDetour<state>, stateName);
+  if (dataTarget != otherData.target) Hook(data, dataTarget, &GetDeviceDataDetour<data>, dataName);
+}
+
+const char* DeviceKind(IDirectInputDevice8W* device) {
+  DIDEVCAPS caps{};
+  caps.dwSize = sizeof(caps);
+  if (FAILED(device->GetCapabilities(&caps))) return "unknown";
+  switch (GET_DIDEVICE_TYPE(caps.dwDevType)) {
+    case DI8DEVTYPE_KEYBOARD: return "keyboard";
+    case DI8DEVTYPE_MOUSE: return "mouse";
+    default: return "other";
   }
-  ComPtr<IDirectInput8W> inputW;
-  ComPtr<IDirectInputDevice8W> keyboardW;
-  if (SUCCEEDED(create(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8W, &inputW, nullptr)) &&
-      SUCCEEDED(inputW->CreateDevice(GUID_SysKeyboard, &keyboardW, nullptr))) {
-    Hook(g_getDeviceStateW, VtableEntry(keyboardW.Get(), kSlotDeviceGetDeviceState), &GetDeviceStateDetour<g_getDeviceStateW>,
-         "IDirectInputDevice8W::GetDeviceState");
-    Hook(g_getDeviceDataW, VtableEntry(keyboardW.Get(), kSlotDeviceGetDeviceData), &GetDeviceDataDetour<g_getDeviceDataW>,
-         "IDirectInputDevice8W::GetDeviceData");
+}
+
+template <Hooked<CreateDeviceFn>& slot, bool kWide>
+HRESULT STDMETHODCALLTYPE CreateDeviceDetour(IUnknown* self, REFGUID guid, IUnknown** device, IUnknown* outer) {
+  const HRESULT hr = slot.original(self, guid, device, outer);
+  if (FAILED(hr) || device == nullptr || *device == nullptr) return hr;
+  void* const created = *device;
+  // GetCapabilities takes no string, so the W declaration serves an A device too.
+  spdlog::info("{}: {} ({}), methods in {}", contract::kGameDevice, DeviceKind(static_cast<IDirectInputDevice8W*>(created)),
+               kWide ? "W" : "A", ModuleName(*static_cast<void* const*>(created)));
+  if constexpr (kWide) {
+    HookReads<g_getDeviceStateW, g_getDeviceDataW, g_getDeviceStateA, g_getDeviceDataA>(
+        created, "IDirectInputDevice8W::GetDeviceState", "IDirectInputDevice8W::GetDeviceData");
   } else {
-    spdlog::error("DirectInput (W) keyboard probe failed; the game keeps keyboard and mouse while the menu is open");
+    HookReads<g_getDeviceStateA, g_getDeviceDataA, g_getDeviceStateW, g_getDeviceDataW>(
+        created, "IDirectInputDevice8A::GetDeviceState", "IDirectInputDevice8A::GetDeviceData");
   }
-  // The ANSI interface has its own vtable; hook its methods unless they are the very functions hooked above.
-  ComPtr<IDirectInput8A> inputA;
-  ComPtr<IDirectInputDevice8A> keyboardA;
-  if (SUCCEEDED(create(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8A, &inputA, nullptr)) &&
-      SUCCEEDED(inputA->CreateDevice(GUID_SysKeyboard, &keyboardA, nullptr))) {
-    void* state = VtableEntry(keyboardA.Get(), kSlotDeviceGetDeviceState);
-    void* data = VtableEntry(keyboardA.Get(), kSlotDeviceGetDeviceData);
-    if (state != g_getDeviceStateW.target) {
-      Hook(g_getDeviceStateA, state, &GetDeviceStateDetour<g_getDeviceStateA>, "IDirectInputDevice8A::GetDeviceState");
-    }
-    if (data != g_getDeviceDataW.target) {
-      Hook(g_getDeviceDataA, data, &GetDeviceDataDetour<g_getDeviceDataA>, "IDirectInputDevice8A::GetDeviceData");
-    }
+  return hr;
+}
+
+// The game's DirectInput8Create: System32's, with CreateDevice hooked on the object it returns.
+HRESULT CreateDirectInput(HINSTANCE instance, DWORD version, REFIID iid, void** out, IUnknown* outer) {
+  static const auto create = [] {
+    // The path the other exports forward to (proxy_dinput8.cpp), so this is the same module.
+    const HMODULE system = LoadLibraryW(L"\\\\.\\GLOBALROOT\\SystemRoot\\System32\\dinput8.dll");
+    return reinterpret_cast<DirectInput8CreateFn>(system != nullptr ? GetProcAddress(system, "DirectInput8Create") : nullptr);
+  }();
+  if (create == nullptr) {
+    spdlog::error("System32 dinput8.dll has no DirectInput8Create; the game gets no DirectInput");
+    return E_FAIL;
   }
+  const HRESULT hr = create(instance, version, iid, out, outer);
+  if (FAILED(hr) || out == nullptr || *out == nullptr) return hr;
+  void* const target = VtableEntry(*out, kSlotInputCreateDevice);
+  if (iid == IID_IDirectInput8W && target != g_createDeviceA.target) {
+    Hook(g_createDeviceW, target, &CreateDeviceDetour<g_createDeviceW, true>, "IDirectInput8W::CreateDevice");
+  } else if (iid == IID_IDirectInput8A && target != g_createDeviceW.target) {
+    Hook(g_createDeviceA, target, &CreateDeviceDetour<g_createDeviceA, false>, "IDirectInput8A::CreateDevice");
+  }
+  return hr;
 }
 
 void HookMessages() {
@@ -561,7 +595,6 @@ void HookMessages() {
 DWORD WINAPI InstallThread(void*) {
   capture::SetDumpShaders(LoadSettings().dumpShaders);
   HookGraphics();
-  HookDirectInput();
   HookMessages();
   return 0;
 }
@@ -584,3 +617,9 @@ void Install() {
 }
 
 }  // namespace ets2dlss::hooks
+
+// Exported as DirectInput8Create (proxy_dinput8.cpp).
+extern "C" HRESULT WINAPI ProxyDirectInput8Create(HINSTANCE instance, DWORD version, REFIID iid, void** out,
+                                                  IUnknown* outer) {
+  return ets2dlss::hooks::CreateDirectInput(instance, version, iid, out, outer);
+}
