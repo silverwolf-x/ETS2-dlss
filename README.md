@@ -3,20 +3,24 @@
 给 Euro Truck Simulator 2 / American Truck Simulator（DX11）注入 NVIDIA DLSS 超分辨率（DLSS-SR / DLAA）。
 只用 NVIDIA 官方 [DLSS SDK](https://github.com/NVIDIA/DLSS)，不含任何其他 mod 的代码或着色器。
 
-> **状态：P0 骨架。** 已能挂进游戏进程，拿到 D3D11 设备和交换链，初始化 NGX 并探测 DLSS 是否可用。还没有替换任何渲染。
+> **状态：P0 + 菜单。** 能挂进游戏进程，拿到交换链和 D3D11 设备，初始化 NGX 并探测 DLSS，游戏内按 Insert 打开设置菜单。
+> 还没有替换任何渲染（P1/P2 接管游戏 TAA）。
 
 ## 工作原理
 
 ```
 eurotrucks2.exe / amtrucks.exe
- │ 启动时按导入表加载 dinput8.dll（游戏目录里的这个是本项目）
+ │ 渲染器先起来（game.log：DXGI 在 7.4 s 建好交换链）
+ │ 之后才在运行时 LoadLibrary("dinput8.dll") 初始化键鼠（game.log：[di8] 在 19 s）
  ▼
-dinput8.dll（本项目）
+dinput8.dll（本项目，放在游戏目录）
  ├─ 导出：6 个全部转发到 System32\dinput8.dll（perfect-dll-proxy 生成，无桩代码）
- ├─ DllMain：MinHook 挂 d3d11!D3D11CreateDevice / D3D11CreateDeviceAndSwapChain
- ├─ 设备创建后：挂 IDXGIFactory::CreateSwapChain / IDXGIFactory2::CreateSwapChainForHwnd
- ├─ 交换链创建后：挂 IDXGISwapChain::Present / Present1 / ResizeBuffers
- └─ 首次 Present：NGX 初始化（ProjectID + CUSTOM 引擎）→ 日志记录 DLSS-SR 是否可用
+ ├─ DllMain：只开一个线程（加载器锁下不能建 D3D / DirectInput 对象）
+ ├─ 线程：建一个 8×8 的 WARP 探针交换链 → 取虚表 → MinHook 挂 Present / Present1
+ │         所有 DXGI 交换链共用这份实现，所以游戏的交换链不管早于还是晚于我们创建都能接管
+ ├─ 线程：建一个探针键盘设备 → 挂 IDirectInputDevice8{W,A}::GetDeviceState / GetDeviceData
+ ├─ 首次 Present：NGX 初始化（ProjectID + CUSTOM 引擎），记录 DLSS-SR 是否可用
+ └─ 每次 Present：轮询菜单热键；菜单打开时用 Dear ImGui 画在后台缓冲上
 ```
 
 ## 设计决定
@@ -25,24 +29,54 @@ dinput8.dll（本项目）
    DLSS 只接替 TAA resolve 那一个 pass，不另造一套抖动。
 2. **运动矢量的缺口靠 DXBC 双求值补（P4）。** 驾驶室、拖车和车流的运动跟相机不同，
    做法是给场景 VS 打补丁，用上一帧常量再算一次位置，得到逐顶点的精确运动。
-3. **插帧不做。** RTX 40/50 用驱动级的 NVIDIA Smooth Motion，它支持 DX11。
-4. **不造轮子，依赖一律用最新：**
+3. **插帧不自己做，用驱动级 Smooth Motion。** 理由：
+   - DLSS 帧生成只能通过 Streamline 接入，NVIDIA 官方要求 DX12；ETS2 1.62 的正式渲染器仍是 DX11，DX12 只有非官方的 `-rdevice dx12`。
+   - 在 DX11 上做就得自己搭 D3D11→D3D12 桥：共享纹理、D3D12 呈现器、Reflex、无 HUD 的颜色输入，还要全屏准确的运动矢量。
+     依赖和风险都翻几倍，而且运动矢量（P4）没做完之前，插出来的帧在驾驶室、后视镜、HUD 上必然撕裂。
+   - RTX 40/50 的 NVIDIA Smooth Motion 是驱动级插帧，支持 DX11，零注入：在 NVIDIA App 里给 `eurotrucks2.exe` 打开即可。
+   - 等 ETS2 正式上 DX12，Streamline 可以直接挂在游戏自己的 D3D12 设备上，那时再接 DLSS-G（P6）。
+4. **菜单按最小占用写：**
+   - 菜单关着时，每帧只多一次 `GetAsyncKeyState`；ImGui 上下文、字体、DX11 后端等第一次打开才创建。
+   - `d3dcompiler_47.dll` 延迟加载，没开过菜单就不会载入。
+   - 中文字体直接内存映射系统的微软雅黑，不复制进进程；ImGui 1.92 的动态图集只烘焙实际画到的字形。
+   - 每帧临时创建后台缓冲的 RTV，Present 返回前释放，不会挡住游戏的 ResizeBuffers。
+   - 输入用轮询，不子类化窗口，所以不依赖游戏用的是哪种输入 API。
+     菜单打开时，DirectInput 读到的键盘、鼠标是空闲状态（方向键、空格不会开动卡车）；方向盘和手柄不拦。
+   - 设置用 Win32 自带的 ini API 读写，不引入解析库。
+5. **不造轮子，依赖一律用最新：**
 
    | 用途 | 组件 | 版本 |
    |---|---|---|
    | 钩子 | MinHook | xrepo 最新版 |
    | 日志 | spdlog | xrepo 最新版 |
+   | 菜单 | Dear ImGui（DX11 后端） | xrepo 最新版 |
    | NGX | DLSS SDK | xrepo 最新版 |
    | 构建 | xmake + `windows-latest` 上的 MSVC | 最新 |
 
    所有依赖都不锁版本，每次构建都用最新的。实际版本见 CI 日志中 xmake 安装包的那几行。
 
+## 游戏内菜单
+
+- **Insert** 开关菜单（ETS2 默认键位里 Insert 没有绑定；Home、End 已被占用）。
+- 方向键移动，空格确认，Tab 切换；窗口获得焦点时也可以用鼠标。
+- 显示内容：显卡、DLSS 是否可用（不可用时给出原因，例如需要更新驱动）、`nvngx_dlss.dll` 版本、输出分辨率和当前模式的渲染分辨率、帧时间。
+- 可以设置：启用 DLSS、模式（DLAA / 质量 / 平衡 / 性能 / 超级性能）、预设（默认 / J / K / L / M）。改动立即写入 ini。
+- 设置文件是 `bin\win_x64\ets2dlss\ets2dlss.ini`：
+
+  ```ini
+  [ets2dlss]
+  Enabled=1
+  Mode=0      ; 0 DLAA, 1 质量, 2 平衡, 3 性能, 4 超级性能
+  Preset=0    ; 0 默认, 10 J, 11 K, 12 L, 13 M
+  MenuKey=45  ; 虚拟键码，十进制。45 = Insert
+  ```
+
 ## 构建
 
 只在 GitHub Actions 上编译（[build.yml](.github/workflows/build.yml)），产物在每次运行的 Artifacts 里。打 `v*` tag 会自动发 Release。
 
-构建系统是 [xmake](https://xmake.io)。minhook、spdlog、dlss 都通过 xrepo 获取，不需要手动准备任何 SDK。
-CI 会缓存 xmake 本体、已安装的包和编译产物；缓存命中时整个 job 的目标耗时在 1 分钟以内。
+构建系统是 [xmake](https://xmake.io)。minhook、spdlog、imgui、dlss 都通过 xrepo 获取，不需要手动准备任何 SDK。
+CI 会缓存 xmake 本体、已安装的包和编译产物。
 
 本地如果装了 xmake，可以生成 IDE 工程或 compile_commands 来做补全（不用于正式构建）：
 
@@ -53,23 +87,31 @@ xmake project -k compile_commands
 
 ## 安装与自检
 
-1. 把 Artifacts 里的 `dinput8.dll` 放进 `<游戏>\bin\win_x64\`。
-2. 在同一目录放一份 `nvngx_dlss.dll`，从 DLSS SDK 的 `lib/Windows_x86_64/rel/` 取最新版。本项目不分发这个文件。
-3. 用 DX11 启动游戏，不要加 `-rdevice dx12` 或 `-rdevice vk`。
-4. 日志在 `bin\win_x64\ets2dlss\ets2dlss.log`。
-5. 不要同时装别的 `dinput8.dll` 或 `dxgi.dll` 类 mod，比如 Snowy Moon、JRDevo DLAA。
+1. 先移除别的 `dinput8.dll` 或 `dxgi.dll` 类 mod（比如 Snowy Moon、JRDevo DLAA）。
+2. 把 Artifacts 里的 `dinput8.dll` 放进 `<游戏>\bin\win_x64\`。
+3. 在同一目录放一份 `nvngx_dlss.dll`，从 DLSS SDK 的 `lib/Windows_x86_64/rel/` 取最新版。本项目不分发这个文件。
+4. 用 DX11 启动游戏，不要加 `-rdevice dx12` 或 `-rdevice vk`。
+5. 日志在 `bin\win_x64\ets2dlss\ets2dlss.log`。
 
 不开游戏也能自检：把 `fake_game.exe`、`dinput8.dll`、`nvngx_dlss.dll` 放在同一目录，运行 `fake_game.exe --hw`。
-日志里出现 `DLSS-SR available=1` 就说明 NGX 在这台机器上能用。
+
+`fake_game` 按游戏的真实顺序运行：先建设备和交换链并 Present，再在运行时加载 dinput8。然后它检查：
+
+- 钩子是否装上；
+- 菜单像素是否画在了后台缓冲上；
+- 菜单开着时 ResizeBuffers 能否成功。
+
+日志里出现 `DLSS-SR available=1` 说明 NGX 在这台机器上能用。
 
 ## 路线图
 
 - [x] **P0** 骨架：代理 + 钩子 + NGX 探测，CI 里用 WARP 假游戏跑集成测试
-- [ ] **P1** 用 RenderDoc 抓一帧：定位原生 TAA resolve pass，弄清 color、depth、MV 的绑定槽位，以及 jitter 在哪个常量缓冲（需要装好游戏）
-- [ ] **P2** 用 DLSS 替换 TAA resolve，先做 DLAA（100% 渲染分辨率）
+- [x] **P5（提前）** 游戏内菜单和 ini 配置；菜单打开时屏蔽 DirectInput 键鼠
+- [ ] **P1** 抓一帧：定位原生 TAA resolve pass，弄清 color、depth、MV 的绑定槽位，以及 jitter 在哪个常量缓冲
+- [ ] **P2** 用 DLSS 替换 TAA resolve，先做 DLAA（100% 渲染分辨率）；菜单里的模式和预设从这里开始生效
 - [ ] **P3** DLSS 超分：游戏渲染缩放设到 100% 以下，DLSS 输出全分辨率；采样器加 mip bias
 - [ ] **P4** DXBC 双求值运动矢量，补齐运动物体
-- [ ] **P5** 游戏内菜单和 ini 配置
+- [ ] **P6** 游戏正式支持 DX12 后，经 Streamline 接 DLSS 帧生成
 
 ## 提交规范
 
@@ -80,6 +122,7 @@ CI 里的 commitlint job 会按 config-conventional 规则检查每个提交。
 
 - [MinHook](https://github.com/TsudaKageyu/minhook)：BSD-2-Clause，静态链接
 - [spdlog](https://github.com/gabime/spdlog)：MIT，静态链接
+- [Dear ImGui](https://github.com/ocornut/imgui)：MIT，静态链接
 - [perfect-dll-proxy](https://github.com/mrexodia/perfect-dll-proxy)：BSL-1.0，生成了 `src/proxy_dinput8.cpp`
 - [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS)：NVIDIA RTX SDK License。静态链接 `nvsdk_ngx_s.lib`；`nvngx_dlss.dll` 不随本项目分发
 

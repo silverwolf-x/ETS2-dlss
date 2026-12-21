@@ -12,6 +12,7 @@
 namespace ets2dlss {
 namespace {
 
+HMODULE g_self = nullptr;
 std::filesystem::path g_moduleDir;
 std::filesystem::path g_dataDir;
 
@@ -30,10 +31,12 @@ std::filesystem::path ModulePath(HMODULE module) {
   }
 }
 
+HMODULE Self() { return g_self; }
 const std::filesystem::path& ModuleDir() { return g_moduleDir; }
 const std::filesystem::path& DataDir() { return g_dataDir; }
 
 void InitRuntime(HMODULE self) {
+  g_self = self;
   g_moduleDir = ModulePath(self).parent_path();
   g_dataDir = g_moduleDir / contract::kDataDirName;
   std::error_code ignored;

@@ -1,13 +1,19 @@
 #include "ngx.h"
 
 #include <d3d11.h>
+#include <dxgi.h>
+#include <wrl/client.h>
 
 #include <nvsdk_ngx.h>
+#include <nvsdk_ngx_helpers.h>
 #include <spdlog/spdlog.h>
 
+#include <cstddef>
+#include <filesystem>
 #include <format>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "contract.h"
 #include "runtime.h"
@@ -18,6 +24,10 @@ namespace {
 // With NVSDK_NGX_ENGINE_TYPE_CUSTOM, NGX wants a GUID-shaped project id.
 constexpr char kProjectId[] = "610038a0-78ab-413c-ab4b-d9dbf186ced3";
 constexpr char kEngineVersion[] = "0.1";
+
+Status g_status;
+// Kept for NGX_DLSS_GET_OPTIMAL_SETTINGS, which needs the capability parameters rather than allocated ones.
+NVSDK_NGX_Parameter* g_caps = nullptr;
 
 void NVSDK_CONV OnNgxLog(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {
   std::string_view text(message != nullptr ? message : "");
@@ -36,9 +46,52 @@ int GetInt(NVSDK_NGX_Parameter* parameters, const char* name) {
   return value;
 }
 
+std::string AdapterName(ID3D11Device* device) {
+  Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+  Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+  DXGI_ADAPTER_DESC desc{};
+  if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgiDevice))) || FAILED(dxgiDevice->GetAdapter(&adapter)) ||
+      FAILED(adapter->GetDesc(&desc))) {
+    return "?";
+  }
+  return Utf8(desc.Description);
+}
+
+std::string FileVersion(const std::filesystem::path& path) {
+  DWORD ignored = 0;
+  const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &ignored);
+  if (size == 0) return "未找到，请放在 dinput8.dll 旁边";
+  std::vector<std::byte> data(size);
+  VS_FIXEDFILEINFO* info = nullptr;
+  UINT length = 0;
+  if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data()) ||
+      !VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &length) || info == nullptr) {
+    return "版本未知";
+  }
+  return std::format("{}.{}.{}.{}", HIWORD(info->dwFileVersionMS), LOWORD(info->dwFileVersionMS),
+                     HIWORD(info->dwFileVersionLS), LOWORD(info->dwFileVersionLS));
+}
+
+NVSDK_NGX_PerfQuality_Value ToPerfQuality(DlssMode mode) {
+  switch (mode) {
+    case DlssMode::Dlaa: return NVSDK_NGX_PerfQuality_Value_DLAA;
+    case DlssMode::Quality: return NVSDK_NGX_PerfQuality_Value_MaxQuality;
+    case DlssMode::Balanced: return NVSDK_NGX_PerfQuality_Value_Balanced;
+    case DlssMode::Performance: return NVSDK_NGX_PerfQuality_Value_MaxPerf;
+    case DlssMode::UltraPerformance: return NVSDK_NGX_PerfQuality_Value_UltraPerformance;
+    case DlssMode::Count: break;
+  }
+  return NVSDK_NGX_PerfQuality_Value_DLAA;
+}
+
 }  // namespace
 
-bool Init(ID3D11Device* device) {
+void Init(ID3D11Device* device) {
+  g_status.adapter = AdapterName(device);
+  g_status.dllVersion = FileVersion(ModuleDir() / L"nvngx_dlss.dll");
+  spdlog::info("device: feature level 0x{:X}, adapter '{}', nvngx_dlss.dll {}", static_cast<unsigned>(device->GetFeatureLevel()),
+               g_status.adapter, g_status.dllVersion);
+
   // nvngx_dlss.dll is looked up in the game's exe folder first, then next to this DLL.
   const std::wstring moduleDir = ModuleDir().wstring();
   const std::wstring dataDir = DataDir().wstring();
@@ -53,26 +106,51 @@ bool Init(ID3D11Device* device) {
   NVSDK_NGX_Result result = NVSDK_NGX_D3D11_Init_with_ProjectID(kProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, kEngineVersion,
                                                                 dataDir.c_str(), device, &info);
   if (NVSDK_NGX_FAILED(result)) {
+    g_status.detail = std::format("NGX 初始化失败 {}", ResultText(result));
     spdlog::warn("{}: failed {}", contract::kNgxInit, ResultText(result));
-    return false;
+    return;
   }
+  g_status.initialized = true;
 
   NVSDK_NGX_Parameter* caps = nullptr;
   result = NVSDK_NGX_D3D11_GetCapabilityParameters(&caps);
   if (NVSDK_NGX_FAILED(result) || caps == nullptr) {
+    g_status.detail = std::format("能力查询失败 {}", ResultText(result));
     spdlog::warn("{}: ok, capability query failed {}", contract::kNgxInit, ResultText(result));
-    return false;
+    return;
   }
   const int available = GetInt(caps, NVSDK_NGX_Parameter_SuperSampling_Available);
   const int needsDriver = GetInt(caps, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver);
   const int minMajor = GetInt(caps, NVSDK_NGX_Parameter_SuperSampling_MinDriverVersionMajor);
   const int minMinor = GetInt(caps, NVSDK_NGX_Parameter_SuperSampling_MinDriverVersionMinor);
-  const int featureInit = GetInt(caps, NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult);
-  NVSDK_NGX_D3D11_DestroyParameters(caps);
-
+  const auto featureInit = static_cast<NVSDK_NGX_Result>(GetInt(caps, NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult));
+  g_caps = caps;
+  g_status.available = available != 0;
+  if (!g_status.available) {
+    g_status.detail = needsDriver != 0 ? std::format("需要更新驱动（至少 {}.{}）", minMajor, minMinor)
+                                       : std::format("不可用 {}", ResultText(featureInit));
+  }
   spdlog::info("{}: ok, DLSS-SR available={} needsUpdatedDriver={} (min {}.{}) featureInitResult={}", contract::kNgxInit,
-               available, needsDriver, minMajor, minMinor, ResultText(static_cast<NVSDK_NGX_Result>(featureInit)));
-  return available != 0;
+               available, needsDriver, minMajor, minMinor, ResultText(featureInit));
+}
+
+const Status& GetStatus() { return g_status; }
+
+Size OptimalRenderSize(Size output, DlssMode mode) {
+  if (!g_status.available || g_caps == nullptr || output.width == 0 || output.height == 0) return {};
+  // The menu asks every frame it is open; NGX only needs asking when the inputs change.
+  static Size lastOutput;
+  static DlssMode lastMode = DlssMode::Count;
+  static Size lastRender;
+  if (output == lastOutput && mode == lastMode) return lastRender;
+  unsigned width = 0, height = 0, maxWidth = 0, maxHeight = 0, minWidth = 0, minHeight = 0;
+  float sharpness = 0.0f;
+  const NVSDK_NGX_Result result = NGX_DLSS_GET_OPTIMAL_SETTINGS(g_caps, output.width, output.height, ToPerfQuality(mode), &width,
+                                                                &height, &maxWidth, &maxHeight, &minWidth, &minHeight, &sharpness);
+  lastOutput = output;
+  lastMode = mode;
+  lastRender = NVSDK_NGX_FAILED(result) ? Size{} : Size{width, height};
+  return lastRender;
 }
 
 }  // namespace ets2dlss::ngx

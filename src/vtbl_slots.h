@@ -5,11 +5,10 @@
 extern "C" {
 #endif
 
-extern const unsigned kSlotFactoryCreateSwapChain;
-extern const unsigned kSlotFactory2CreateSwapChainForHwnd;
 extern const unsigned kSlotSwapChainPresent;
-extern const unsigned kSlotSwapChainResizeBuffers;
 extern const unsigned kSlotSwapChain1Present1;
+extern const unsigned kSlotDeviceGetDeviceState;
+extern const unsigned kSlotDeviceGetDeviceData;
 
 #ifdef __cplusplus
 }

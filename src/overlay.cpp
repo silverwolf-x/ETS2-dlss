@@ -1,0 +1,368 @@
+#include "overlay.h"
+
+#include <windows.h>
+
+#include <d3d11.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+
+#include <backends/imgui_impl_dx11.h>
+#include <imgui.h>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <format>
+#include <iterator>
+#include <string>
+
+#include "contract.h"
+#include "ngx.h"
+#include "runtime.h"
+#include "settings.h"
+
+namespace ets2dlss::overlay {
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+// Input is polled with GetAsyncKeyState once per frame: it works whatever API the game reads input with, and while the
+// menu is closed the whole cost is one call for the menu key.
+struct NavKey {
+  int vk;
+  ImGuiKey key;
+};
+constexpr NavKey kNavKeys[] = {
+    {VK_UP, ImGuiKey_UpArrow},       {VK_DOWN, ImGuiKey_DownArrow}, {VK_LEFT, ImGuiKey_LeftArrow},
+    {VK_RIGHT, ImGuiKey_RightArrow}, {VK_SPACE, ImGuiKey_Space},    {VK_RETURN, ImGuiKey_Enter},
+    {VK_ESCAPE, ImGuiKey_Escape},    {VK_TAB, ImGuiKey_Tab},        {VK_SHIFT, ImGuiMod_Shift},
+};
+constexpr int kMouseButtons[] = {VK_LBUTTON, VK_RBUTTON};
+
+constexpr const char* kModeNames[] = {"DLAA（原生分辨率）", "质量", "平衡", "性能", "超级性能"};
+static_assert(std::size(kModeNames) == static_cast<std::size_t>(DlssMode::Count));
+
+// Render thread only. Leaked on purpose: no COM Release() from static destructors while the process exits.
+struct State {
+  IDXGISwapChain* swapChain = nullptr;  // the one last attached to; not owned
+  HWND window = nullptr;
+  ComPtr<ID3D11Device> device;
+  ComPtr<ID3D11DeviceContext> context;
+  bool settingsLoaded = false;
+  Settings settings;
+  std::string menuKeyName;
+  bool openRequested = false;  // kOpenMenuEnv
+  bool backendReady = false;   // ImGui DX11 backend made on device
+  float scale = 1.0f;
+  bool menuKeyWasDown = false;
+  bool focused = false;
+  std::array<bool, std::size(kNavKeys)> navDown{};
+  std::array<bool, std::size(kMouseButtons)> buttonsDown{};
+  LONGLONG lastFrame = 0;
+  double frameMs = 0.0;
+  bool drawnLogged = false;
+  bool targetWarned = false;
+};
+State& g = *new State();
+
+std::atomic<bool> g_open{false};
+// From closing the menu until its key is released: the game must not see that press either.
+std::atomic<bool> g_holdInput{false};
+
+bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+std::string KeyName(int vk) {
+  const UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC_EX);
+  LONG lParam = static_cast<LONG>((scan & 0xFF) << 16);
+  if ((scan & 0xFF00) != 0) lParam |= 1 << 24;  // extended key: "Insert", not "Num 0"
+  wchar_t name[64]{};
+  const int length = GetKeyNameTextW(lParam, name, static_cast<int>(std::size(name)));
+  return length > 0 ? Utf8({name, static_cast<std::size_t>(length)}) : std::format("VK {}", vk);
+}
+
+// Microsoft YaHei, mapped read-only rather than read into memory: ImGui 1.92 bakes only the glyphs the menu draws, and the
+// file's pages stay shared with every other process that uses the font.
+void AddMenuFont(ImGuiIO& io, float pixels) {
+  wchar_t windows[MAX_PATH]{};
+  const UINT length = GetWindowsDirectoryW(windows, MAX_PATH);
+  const std::wstring path = std::wstring(windows, length) + L"\\Fonts\\msyh.ttc";
+  const HANDLE file =
+      CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file != INVALID_HANDLE_VALUE) {
+    LARGE_INTEGER size{};
+    const HANDLE mapping = GetFileSizeEx(file, &size) ? CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
+    CloseHandle(file);
+    void* view = mapping != nullptr ? MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) : nullptr;
+    if (mapping != nullptr) CloseHandle(mapping);  // the view keeps the section alive
+    if (view != nullptr) {
+      ImFontConfig config;
+      config.FontDataOwnedByAtlas = false;  // the view lives as long as the process
+      if (io.Fonts->AddFontFromMemoryTTF(view, static_cast<int>(size.QuadPart), pixels, &config) != nullptr) return;
+      UnmapViewOfFile(view);
+    }
+  }
+  spdlog::warn("menu: msyh.ttc unavailable, Chinese text will not render");
+  ImFontConfig config;
+  config.SizePixels = pixels;
+  io.Fonts->AddFontDefault(&config);
+}
+
+// Binds to the swapchain being presented: the first one, or a new one after the game recreated it.
+bool Attach(IDXGISwapChain* swapChain) {
+  if (swapChain == g.swapChain) return g.device != nullptr;
+  g.swapChain = swapChain;
+  DXGI_SWAP_CHAIN_DESC desc{};
+  ComPtr<ID3D11Device> device;
+  if (FAILED(swapChain->GetDesc(&desc)) || FAILED(swapChain->GetDevice(IID_PPV_ARGS(&device)))) {
+    g.device.Reset();
+    g.context.Reset();
+    return false;
+  }
+  g.window = desc.OutputWindow;
+  if (device != g.device) {
+    if (g.backendReady) ImGui_ImplDX11_Shutdown();
+    g.backendReady = false;
+    g.device = std::move(device);
+    g.context.Reset();
+    g.device->GetImmediateContext(&g.context);
+  }
+  if (!g.settingsLoaded) {
+    g.settingsLoaded = true;
+    g.settings = LoadSettings();
+    g.menuKeyName = KeyName(g.settings.menuKey);
+    wchar_t flag[2]{};
+    g.openRequested = GetEnvironmentVariableW(contract::kOpenMenuEnv, flag, 2) == 1 && flag[0] == L'1';
+    spdlog::info("menu key {} ({}); settings: enabled {} mode {} preset {}", g.menuKeyName, g.settings.menuKey,
+                 g.settings.enabled, static_cast<int>(g.settings.mode), g.settings.preset);
+  }
+  return true;
+}
+
+// Context, font and backend wait for the first open: a menu nobody opens costs no memory and loads no d3dcompiler.
+bool InitImGui(IDXGISwapChain* swapChain) {
+  if (ImGui::GetCurrentContext() == nullptr) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    swapChain->GetDesc(&desc);
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;  // settings live in ets2dlss.ini; the window has a fixed place
+    io.LogFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NoMouseCursorChange;
+    io.MouseDrawCursor = true;  // the game hides the system cursor while driving
+    g.scale = std::max(1.0f, static_cast<float>(desc.BufferDesc.Height) / 1080.0f);
+    ImGui::StyleColorsDark();
+    ImGui::GetStyle().ScaleAllSizes(g.scale);
+    AddMenuFont(io, std::round(18.0f * g.scale));
+  }
+  if (!g.backendReady) {
+    g.backendReady = ImGui_ImplDX11_Init(g.device.Get(), g.context.Get());
+    if (!g.backendReady) spdlog::error("menu: ImGui DX11 backend init failed");
+  }
+  return g.backendReady;
+}
+
+void SetOpen(bool open, IDXGISwapChain* swapChain) {
+  if (open == g_open.load(std::memory_order_relaxed)) return;
+  if (open) {
+    if (!InitImGui(swapChain)) return;
+    g.lastFrame = 0;
+  } else {
+    // ImGui gets a release for everything it saw pressed, so nothing is stuck down when the menu reopens.
+    ImGuiIO& io = ImGui::GetIO();
+    for (std::size_t i = 0; i < std::size(kNavKeys); ++i) {
+      if (g.navDown[i]) io.AddKeyEvent(kNavKeys[i].key, false);
+    }
+    for (std::size_t i = 0; i < std::size(kMouseButtons); ++i) {
+      if (g.buttonsDown[i]) io.AddMouseButtonEvent(static_cast<int>(i), false);
+    }
+    g.navDown = {};
+    g.buttonsDown = {};
+    g_holdInput = true;
+  }
+  g_open = open;
+  spdlog::info("menu {}", open ? "opened" : "closed");
+}
+
+void FeedInput(ImGuiIO& io) {
+  const bool focused = GetForegroundWindow() == g.window;
+  if (focused != g.focused) {
+    g.focused = focused;
+    io.AddFocusEvent(focused);
+  }
+  if (!focused) return;
+  POINT cursor{};
+  RECT client{};
+  if (GetCursorPos(&cursor) && ScreenToClient(g.window, &cursor) && GetClientRect(g.window, &client) && client.right > 0 &&
+      client.bottom > 0) {
+    // The back buffer need not match the client area (DPI scaling, a fullscreen mode): map between the two.
+    io.AddMousePosEvent(static_cast<float>(cursor.x) * io.DisplaySize.x / static_cast<float>(client.right),
+                        static_cast<float>(cursor.y) * io.DisplaySize.y / static_cast<float>(client.bottom));
+  }
+  for (std::size_t i = 0; i < std::size(kMouseButtons); ++i) {
+    const bool down = KeyDown(kMouseButtons[i]);
+    if (down != g.buttonsDown[i]) {
+      g.buttonsDown[i] = down;
+      io.AddMouseButtonEvent(static_cast<int>(i), down);
+    }
+  }
+  for (std::size_t i = 0; i < std::size(kNavKeys); ++i) {
+    const bool down = KeyDown(kNavKeys[i].vk);
+    if (down != g.navDown[i]) {
+      g.navDown[i] = down;
+      io.AddKeyEvent(kNavKeys[i].key, down);
+    }
+  }
+}
+
+const char* PresetName(int value) {
+  for (const Preset& preset : kPresets) {
+    if (preset.value == value) return preset.name;
+  }
+  return kPresets[0].name;
+}
+
+void DrawMenu(const DXGI_SWAP_CHAIN_DESC& desc) {
+  ImGui::SetNextWindowPos(ImVec2(24.0f * g.scale, 24.0f * g.scale));
+  ImGui::SetNextWindowBgAlpha(0.92f);
+  constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove |
+                                      ImGuiWindowFlags_NoSavedSettings;
+  if (ImGui::Begin("ETS2 DLSS " ETS2DLSS_VERSION, nullptr, kFlags)) {
+    const ngx::Status& status = ngx::GetStatus();
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
+
+    ImGui::SeparatorText("状态");
+    ImGui::Text("显卡：%s", status.adapter.c_str());
+    ImGui::Text("DLSS 超分辨率：%s", status.available ? "可用" : status.detail.c_str());
+    ImGui::Text("nvngx_dlss.dll：%s", status.dllVersion.c_str());
+    const ngx::Size output{desc.BufferDesc.Width, desc.BufferDesc.Height};
+    const ngx::Size render = ngx::OptimalRenderSize(output, g.settings.mode);
+    if (render.width != 0) {
+      ImGui::Text("输出 %u×%u → 渲染 %u×%u", output.width, output.height, render.width, render.height);
+    } else {
+      ImGui::Text("输出 %u×%u", output.width, output.height);
+    }
+    ImGui::Text("帧时间：%.2f ms（%.0f FPS）", g.frameMs, g.frameMs > 0.0 ? 1000.0 / g.frameMs : 0.0);
+    ImGui::TextDisabled("接管游戏 TAA：尚未接入。设置会先保存，接入后生效。");
+
+    ImGui::SeparatorText("设置");
+    bool changed = ImGui::Checkbox("启用 DLSS", &g.settings.enabled);
+    int mode = static_cast<int>(g.settings.mode);
+    if (ImGui::Combo("模式", &mode, kModeNames, static_cast<int>(std::size(kModeNames)))) {
+      g.settings.mode = static_cast<DlssMode>(mode);
+      changed = true;
+    }
+    if (ImGui::BeginCombo("预设", PresetName(g.settings.preset))) {
+      for (const Preset& preset : kPresets) {
+        if (ImGui::Selectable(preset.name, preset.value == g.settings.preset)) {
+          g.settings.preset = preset.value;
+          changed = true;
+        }
+      }
+      ImGui::EndCombo();
+    }
+
+    ImGui::SeparatorText("插帧");
+    ImGui::TextUnformatted(
+        "DLSS 帧生成只支持 DX12，ETS2 目前是 DX11。需要插帧请在 NVIDIA App 里给 eurotrucks2.exe 打开 Smooth Motion"
+        "（驱动级，RTX 40/50）。");
+
+    ImGui::Separator();
+    ImGui::TextDisabled("%s 开关菜单 · 方向键移动 · 空格确认 · 改动立即保存", g.menuKeyName.c_str());
+    ImGui::PopTextWrapPos();
+    if (changed) SaveSettings(g.settings);
+  }
+  ImGui::End();
+}
+
+DXGI_FORMAT ViewFormat(DXGI_FORMAT format) {
+  switch (format) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    default: return format;
+  }
+}
+
+void Render(IDXGISwapChain* swapChain) {
+  DXGI_SWAP_CHAIN_DESC desc{};
+  if (FAILED(swapChain->GetDesc(&desc))) return;
+  // A fresh view every frame, gone before Present returns: a view kept across frames would hold the back buffer and make
+  // the game's ResizeBuffers fail.
+  ComPtr<ID3D11Texture2D> backBuffer;
+  ComPtr<ID3D11RenderTargetView> target;
+  D3D11_RENDER_TARGET_VIEW_DESC viewDesc{};
+  viewDesc.Format = ViewFormat(desc.BufferDesc.Format);
+  viewDesc.ViewDimension = desc.SampleDesc.Count > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
+  if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) ||
+      FAILED(g.device->CreateRenderTargetView(backBuffer.Get(), &viewDesc, &target))) {
+    if (!g.targetWarned) {
+      g.targetWarned = true;
+      spdlog::warn("menu: no render target view on the back buffer (format {})", static_cast<int>(desc.BufferDesc.Format));
+    }
+    return;
+  }
+
+  static const LONGLONG frequency = [] {
+    LARGE_INTEGER value{};
+    QueryPerformanceFrequency(&value);
+    return value.QuadPart;
+  }();
+  LARGE_INTEGER now{};
+  QueryPerformanceCounter(&now);
+  const double ms = g.lastFrame != 0 ? 1000.0 * static_cast<double>(now.QuadPart - g.lastFrame) / static_cast<double>(frequency) : 0.0;
+  g.lastFrame = now.QuadPart;
+  g.frameMs = g.frameMs == 0.0 ? ms : g.frameMs * 0.95 + ms * 0.05;
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(static_cast<float>(desc.BufferDesc.Width), static_cast<float>(desc.BufferDesc.Height));
+  io.DeltaTime = ms > 0.0 ? static_cast<float>(ms / 1000.0) : 1.0f / 60.0f;
+  FeedInput(io);
+  ImGui_ImplDX11_NewFrame();
+  ImGui::NewFrame();
+  DrawMenu(desc);
+  ImGui::Render();
+
+  // The backend saves and restores the rest of the pipeline itself; the render targets are ours to put back.
+  ID3D11RenderTargetView* gameTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+  ID3D11DepthStencilView* gameDepth = nullptr;
+  g.context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, gameTargets, &gameDepth);
+  g.context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
+  ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+  g.context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, gameTargets, gameDepth);
+  for (ID3D11RenderTargetView* view : gameTargets) {
+    if (view != nullptr) view->Release();
+  }
+  if (gameDepth != nullptr) gameDepth->Release();
+
+  if (!g.drawnLogged) {
+    g.drawnLogged = true;
+    spdlog::info("{}: {}x{} format {}", contract::kOverlayDrawn, desc.BufferDesc.Width, desc.BufferDesc.Height,
+                 static_cast<int>(desc.BufferDesc.Format));
+  }
+}
+
+}  // namespace
+
+void OnPresent(IDXGISwapChain* swapChain) {
+  if (!Attach(swapChain)) return;
+  const bool menuKeyDown = KeyDown(g.settings.menuKey);
+  if (menuKeyDown && !g.menuKeyWasDown && GetForegroundWindow() == g.window) {
+    SetOpen(!g_open.load(std::memory_order_relaxed), swapChain);
+  }
+  g.menuKeyWasDown = menuKeyDown;
+  if (g.openRequested) {
+    g.openRequested = false;
+    SetOpen(true, swapChain);
+  }
+  if (!menuKeyDown && g_holdInput.load(std::memory_order_relaxed)) g_holdInput = false;
+  if (g_open.load(std::memory_order_relaxed)) Render(swapChain);
+}
+
+bool CapturingInput() { return g_open.load(std::memory_order_relaxed) || g_holdInput.load(std::memory_order_relaxed); }
+
+}  // namespace ets2dlss::overlay

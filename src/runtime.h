@@ -10,10 +10,13 @@ namespace ets2dlss {
 
 std::filesystem::path ModulePath(HMODULE module);
 
+// This DLL.
+HMODULE Self();
+
 // Directory of this DLL: the game's bin\win_x64.
 const std::filesystem::path& ModuleDir();
 
-// ModuleDir()/ets2dlss: our log and NGX's own logs.
+// ModuleDir()/ets2dlss: our log, settings and NGX's own logs.
 const std::filesystem::path& DataDir();
 
 // Called once from DllMain: fixes the directories above and opens the log.
