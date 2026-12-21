@@ -3,7 +3,7 @@
 给 Euro Truck Simulator 2 / American Truck Simulator（DX11）注入 NVIDIA DLSS 超分辨率（DLSS-SR / DLAA）。
 只用 NVIDIA 官方 [DLSS SDK](https://github.com/NVIDIA/DLSS)，不含任何其他 mod 的代码或着色器。
 
-> **状态：P2 进行中。** 能挂进游戏进程，初始化 NGX，游戏内按 Insert 打开设置菜单、抓帧分析。
+> **状态：v0.3.0，P2 进行中。** 能挂进游戏进程，初始化 NGX，游戏内按 Insert 打开设置菜单、抓帧分析。
 > 用 DLAA 接管游戏 TAA 的代码已经接上，游戏内效果还在实测。
 
 ## 工作原理
@@ -68,6 +68,7 @@ dinput8.dll（本项目，放在游戏目录）
    | 日志 | spdlog | xrepo 最新版 |
    | 菜单 | Dear ImGui（DX11 后端） | xrepo 最新版 |
    | NGX | DLSS SDK | xrepo 最新版 |
+   | 语言 | C++26（MSVC 不认 `-std:c++26` 时 xmake 退到 `-std:c++latest`）、C23 | — |
    | 构建 | xmake + `windows-latest` 上的 MSVC | 最新 |
 
    所有依赖都不锁版本，每次构建都用最新的。实际版本见 CI 日志中 xmake 安装包的那几行。
@@ -84,12 +85,20 @@ dinput8.dll（本项目，放在游戏目录）
    UV 缩放（c10.xy、c11.zw）不是 1，就不接管。记地址的槽位有 8 个，新缓冲按轮转顶掉最早的，槽位不会被占满后卡住。
 3. **备输入。** 一个 8×8 计算着色器从视图空间 z 算反向深度，并按 TAA 自己的重投影公式算相机运动矢量
    （不做膨胀，DLSS 自己会做）。视图空间 z 必须是 Texture2D 的 `R16G16B16A16_FLOAT` SRV，否则不接管。
-4. **跑 DLSS。** 不切换 `ID3DDeviceContextState`，直接在游戏的立即上下文上做：先由 `StateGuard` 逐项保存 D3D11 状态
-   （六个阶段的着色器；各阶段的 SRV、采样器、带偏移的常量缓冲；CS 与 PS 的 UAV，11_1 及以上的设备 64 个槽、以下 8 个；
-   RT、DSV、混合、深度模板、光栅、视口、裁剪、IA 拓扑与顶点/索引缓冲），只绑计算着色器要的 cb0/t0/u0/u1 跑一次，恢复；
-   在游戏原状态上调 NGX，再恢复；最后只换像素着色器和 t2 画写回，结束时又恢复一次，游戏拿回的状态与进来时完全一致。
-   ETS2 在渲染线程画、在主线程 Present，所以设备开了多线程保护时，整段工作持有设备锁（`ID3D11Multithread`），
-   菜单绘制也一样，另一个线程的调用插不进来；没开时游戏自己把两个线程隔开，不加锁。帧序号按深度打包 pass 计，不跟 Present 走。
+4. **跑 DLSS。** 不切换 `ID3DDeviceContextState`，直接在游戏的立即上下文上做，每一步都只保存、恢复自己动过的东西：
+   - 算输入：`ComputeBindingGuard` 只存 CS 着色器、CS 的 t0、u0/u1 和带偏移的 cb0，绑上自己的跑一次，原样放回；
+   - 调 NGX：NGX 会绑什么不可知，所以只在这一步用 `StateGuard` 存下完整状态（六个阶段的着色器；各阶段的 SRV、采样器、
+     带偏移的常量缓冲；CS 与 PS 的 UAV，11_1 及以上的设备 64 个槽、以下 8 个；RT、DSV、混合、深度模板、光栅、视口、裁剪、
+     IA 拓扑与顶点/索引缓冲），调完立刻恢复一次，析构时不再重复；
+   - 写回：`PixelBindingGuard` 只存 PS 着色器和 t2，换上写回着色器画完放回。
+   游戏拿回的状态与进来时完全一致。ETS2 在渲染线程画、在主线程 Present，所以设备开了多线程保护时，整段工作持有设备锁
+   （`ID3D11Multithread`，每个上下文只查询一次接口，每帧只调 `GetMultithreadProtected`），菜单绘制也一样，另一个线程的调用
+   插不进来；没开时游戏自己把两个线程隔开，不加锁。帧序号按深度打包 pass 计，不跟 Present 走。
+
+   每帧的固定开销尽量压到常数：同一个上下文直接复用管线，不再每帧 `GetDevice`；颜色输入、目标、常量缓冲、视图深度这几个
+   视图/缓冲的描述按指针缓存（持有引用，地址不会被复用），绑定没变就不再 `GetResource`/`QueryInterface`/`GetDesc`；
+   常量的六行每帧照读，尺寸和抖动每帧照验。渲染尺寸只在变化时才加锁写给菜单。`Map` 钩子在 TAA 出现前一个槽位都不看，
+   之后最多看 8 个；查常量缓冲先看上次命中的槽位。
 5. **写回。** TAA 的输出纹理没有 UAV，所以换上一个小像素着色器，沿用游戏这次 draw 的目标、顶点和常量：
    RT0 写 DLSS 的结果，RT1 写同一颜色加 TAA 的历史标志位。关掉 DLSS 时，游戏的 TAA 能直接接着用这份历史。
    DLSS 输出纹理的格式取 TAA 颜色输入 SRV 的格式（纹理是 typeless 时也对得上），尺寸或格式一变就重建。
@@ -143,7 +152,7 @@ DLAA 的输入输出都是游戏的渲染分辨率（`config.cfg` 的 `r_scale_x
 
 只在 GitHub Actions 上编译（[build.yml](.github/workflows/build.yml)），产物在每次运行的 Artifacts 里。打 `v*` tag 会自动发 Release。
 
-构建系统是 [xmake](https://xmake.io)。minhook、spdlog、imgui、dlss 都通过 xrepo 获取，不需要手动准备任何 SDK。
+构建系统是 [xmake](https://xmake.io)，语言标准 C++26（`set_languages("clatest", "cxx26")`），`/W4` 无警告。minhook、spdlog、imgui、dlss 都通过 xrepo 获取，不需要手动准备任何 SDK。
 CI 会缓存 xmake 本体、已安装的包和编译产物。
 
 本地如果装了 xmake，可以生成 IDE 工程或 compile_commands 来做补全（不用于正式构建）：

@@ -9,12 +9,16 @@
 #include <MinHook.h>
 #include <spdlog/spdlog.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include "capture.h"
 #include "contract.h"
@@ -168,8 +172,8 @@ void* VtableEntry(void* object, unsigned slot) {
 // Hooks target once. A second, different implementation of the same method is refused: it would
 // need its own trampoline, and sharing slot.original would call the wrong function.
 template <class Fn>
-bool Hook(Hooked<Fn>& slot, void* target, std::type_identity_t<Fn> detour, const char* name) {
-  std::scoped_lock lock(g_hookMutex);
+bool Hook(Hooked<Fn>& slot, void* target, std::type_identity_t<Fn> detour, std::string_view name) {
+  const std::scoped_lock lock(g_hookMutex);
   if (slot.target == target) return true;
   if (slot.target != nullptr) {
     spdlog::warn("{} has a second implementation at {} (hooked one at {}); left alone", name, target, slot.target);
@@ -209,8 +213,8 @@ void FirstPresent(IDXGISwapChain* swapChain) {
   DXGI_SWAP_CHAIN_DESC desc{};
   swapChain->GetDesc(&desc);
   spdlog::info("{}: {}x{} format {} buffers {} swap effect {} windowed {} flags 0x{:X}", contract::kFirstPresent,
-               desc.BufferDesc.Width, desc.BufferDesc.Height, static_cast<int>(desc.BufferDesc.Format), desc.BufferCount,
-               static_cast<int>(desc.SwapEffect), desc.Windowed, desc.Flags);
+               desc.BufferDesc.Width, desc.BufferDesc.Height, std::to_underlying(desc.BufferDesc.Format), desc.BufferCount,
+               std::to_underlying(desc.SwapEffect), desc.Windowed, desc.Flags);
   ComPtr<ID3D11Device> device;
   if (FAILED(swapChain->GetDevice(IID_PPV_ARGS(&device)))) {
     spdlog::warn("{}: skipped, the swapchain is not on a D3D11 device", contract::kNgxInit);
@@ -380,7 +384,7 @@ std::atomic<unsigned> g_readsNoted{0};
 
 // Logs once per method and device type which of the game's reads the menu holds back.
 void NoteRead(unsigned method, BYTE type) {
-  constexpr const char* kMethods[] = {"GetDeviceState", "GetDeviceData"};
+  constexpr std::array<std::string_view, 2> kMethods{"GetDeviceState", "GetDeviceData"};
   const bool mouse = type == DI8DEVTYPE_MOUSE;
   const unsigned bit = 1u << (method * 2 + (mouse ? 1u : 0u));
   if ((g_readsNoted.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
@@ -504,25 +508,21 @@ void HookDevice(ID3D11Device* device) {
 }
 
 void HookGraphics() {
-  WNDCLASSEXW windowClass{};
-  windowClass.cbSize = sizeof(windowClass);
-  windowClass.lpfnWndProc = DefWindowProcW;
-  windowClass.hInstance = Self();
-  windowClass.lpszClassName = L"ets2dlss_probe";
+  const WNDCLASSEXW windowClass{.cbSize = sizeof(WNDCLASSEXW),
+                                .lpfnWndProc = DefWindowProcW,
+                                .hInstance = Self(),
+                                .lpszClassName = L"ets2dlss_probe"};
   RegisterClassExW(&windowClass);
   const HWND window =
       CreateWindowExW(0, windowClass.lpszClassName, L"", WS_POPUP, 0, 0, 8, 8, nullptr, nullptr, windowClass.hInstance, nullptr);
 
-  DXGI_SWAP_CHAIN_DESC desc{};
-  desc.BufferDesc.Width = 8;
-  desc.BufferDesc.Height = 8;
-  desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-  desc.SampleDesc.Count = 1;
-  desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-  desc.BufferCount = 2;
-  desc.OutputWindow = window;
-  desc.Windowed = TRUE;
-  desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+  const DXGI_SWAP_CHAIN_DESC desc{.BufferDesc = {.Width = 8, .Height = 8, .Format = DXGI_FORMAT_R8G8B8A8_UNORM},
+                                  .SampleDesc = {.Count = 1, .Quality = 0},
+                                  .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                                  .BufferCount = 2,
+                                  .OutputWindow = window,
+                                  .Windowed = TRUE,
+                                  .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD};
   ComPtr<IDXGISwapChain> swapChain;
   ComPtr<ID3D11Device> device;
   // WARP: no second device on the game's GPU, and the swapchain is the same DXGI class.
@@ -552,7 +552,7 @@ void HookGraphics() {
 // Hooks a device's reads where its methods are, unless the other character set already hooked those very functions.
 template <Hooked<GetDeviceStateFn>& state, Hooked<GetDeviceDataFn>& data, Hooked<GetDeviceStateFn>& otherState,
           Hooked<GetDeviceDataFn>& otherData>
-void HookReads(void* device, const char* stateName, const char* dataName) {
+void HookReads(void* device, std::string_view stateName, std::string_view dataName) {
   void* const stateTarget = VtableEntry(device, kSlotDeviceGetDeviceState);
   void* const dataTarget = VtableEntry(device, kSlotDeviceGetDeviceData);
   if (stateTarget != otherState.target) Hook(state, stateTarget, &GetDeviceStateDetour<state>, stateName);

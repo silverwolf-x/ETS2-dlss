@@ -19,6 +19,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -29,6 +30,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <print>
 #include <span>
 #include <sstream>
 #include <string>
@@ -44,7 +46,7 @@ namespace contract = ets2dlss::contract;
 namespace {
 
 constexpr float kClear[4] = {0.1f, 0.2f, 0.3f, 1.0f};
-constexpr int kClearBytes[3] = {26, 51, 77};  // kClear as UNORM8, give or take rounding
+constexpr std::array kClearBytes{26, 51, 77};  // kClear as UNORM8, give or take rounding
 // In the pixel shader's slot 0: the capture must dump these for the full-screen draw.
 constexpr float kConstants[4] = {1.5f, -0.25f, 42.0f, 7.0f};
 constexpr char kConstantsText[] = "1.5 -0.25 42 7";
@@ -118,8 +120,8 @@ TaaRows MakeTaaRows(UINT width, UINT height) {
 }
 constexpr float kScene[4] = {0.1f, 0.2f, 0.3f, -10.0f};  // the TAA's colour, with view-space z in w
 
-int Fail(const char* what, HRESULT hr = S_OK) {
-  std::fprintf(stderr, "FAIL: %s (hr=0x%08lX)\n", what, static_cast<unsigned long>(hr));
+int Fail(std::string_view what, HRESULT hr = S_OK) {
+  std::println(stderr, "FAIL: {} (hr=0x{:08X})", what, static_cast<unsigned long>(hr));
   return 1;
 }
 
@@ -185,7 +187,12 @@ struct Game {
     if (pixelShader) {
       D3D11_TEXTURE2D_DESC desc{};
       backBuffer->GetDesc(&desc);
-      const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0.0f, 1.0f};
+      const D3D11_VIEWPORT viewport{.TopLeftX = 0.0f,
+                                    .TopLeftY = 0.0f,
+                                    .Width = static_cast<float>(desc.Width),
+                                    .Height = static_cast<float>(desc.Height),
+                                    .MinDepth = 0.0f,
+                                    .MaxDepth = 1.0f};
       context->OMSetRenderTargets(1, view.GetAddressOf(), nullptr);
       context->RSSetViewports(1, &viewport);
       context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -208,7 +215,12 @@ struct Game {
                 sizeof(taaRows));
     context->Unmap(taaConstants.Get(), 0);
     context->ClearRenderTargetView(scene.target.Get(), kScene);
-    const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(taaWidth), static_cast<float>(taaHeight), 0.0f, 1.0f};
+    const D3D11_VIEWPORT viewport{.TopLeftX = 0.0f,
+                                  .TopLeftY = 0.0f,
+                                  .Width = static_cast<float>(taaWidth),
+                                  .Height = static_cast<float>(taaHeight),
+                                  .MinDepth = 0.0f,
+                                  .MaxDepth = 1.0f};
     context->RSSetViewports(1, &viewport);
     context1->PSSetConstantBuffers1(0, 1, taaConstants.GetAddressOf(), &kTaaFirstConstant, &kTaaConstantCount);
     context->OMSetRenderTargets(1, history.target.GetAddressOf(), nullptr);
@@ -227,14 +239,14 @@ struct Game {
   }
 
   // Right after the TAA draw, which the proxy may have drawn in the game's place: the game's state is as it set it up.
-  void ExpectState(const char* what, void* got, void* expected) {
+  void ExpectState(std::string_view what, const void* got, const void* expected) {
     if (got == expected) return;
-    std::fprintf(stderr, "FAIL: state after the TAA draw: %s got %p expected %p\n", what, got, expected);
+    std::println(stderr, "FAIL: state after the TAA draw: {} got {} expected {}", what, got, expected);
     ++stateFailures;
   }
-  void ExpectState(const char* what, UINT got, UINT expected) {
+  void ExpectState(std::string_view what, UINT got, UINT expected) {
     if (got == expected) return;
-    std::fprintf(stderr, "FAIL: state after the TAA draw: %s got %u expected %u\n", what, got, expected);
+    std::println(stderr, "FAIL: state after the TAA draw: {} got {} expected {}", what, got, expected);
     ++stateFailures;
   }
   void CheckTaaState() {
@@ -258,7 +270,7 @@ struct Game {
     for (std::size_t i = 0; i < targets.size(); ++i) targets[i].Attach(rawTargets[i]);
     const std::array<ID3D11RenderTargetView*, 2> expected{output.target.Get(), history.target.Get()};
     for (std::size_t i = 0; i < targets.size(); ++i) {
-      ExpectState(std::format("RT{}", i).c_str(), targets[i].Get(), i < expected.size() ? expected[i] : nullptr);
+      ExpectState(std::format("RT{}", i), targets[i].Get(), i < expected.size() ? expected[i] : nullptr);
     }
     ExpectState("DSV", depthTarget.Get(), nullptr);
     std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports{};
@@ -290,7 +302,7 @@ struct Game {
     desc.MiscFlags = 0;
     ComPtr<ID3D11Texture2D> staging;
     if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging))) return rgba;
-    const D3D11_BOX box{x, y, 0, x + 1, y + 1, 1};
+    const D3D11_BOX box{.left = x, .top = y, .front = 0, .right = x + 1, .bottom = y + 1, .back = 1};
     context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, backBuffer.Get(), 0, &box);
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
@@ -305,7 +317,7 @@ HRESULT Compile(const char* entry, const char* target, ComPtr<ID3DBlob>& blob) {
   ComPtr<ID3DBlob> errors;
   const HRESULT hr = D3DCompile(kShaderSource, sizeof(kShaderSource) - 1, "fake_game", nullptr, nullptr, entry, target, 0,
                                 0, &blob, &errors);
-  if (FAILED(hr) && errors) std::fprintf(stderr, "%s\n", static_cast<const char*>(errors->GetBufferPointer()));
+  if (FAILED(hr) && errors) std::println(stderr, "{}", static_cast<const char*>(errors->GetBufferPointer()));
   return hr;
 }
 
@@ -323,15 +335,16 @@ struct ShaderNames {
 };
 
 HRESULT CreateTarget(ID3D11Device* device, UINT width, UINT height, Target& out) {
-  D3D11_TEXTURE2D_DESC desc{};
-  desc.Width = width;
-  desc.Height = height;
-  desc.MipLevels = 1;
-  desc.ArraySize = 1;
-  desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-  desc.SampleDesc.Count = 1;
-  desc.Usage = D3D11_USAGE_DEFAULT;
-  desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  const D3D11_TEXTURE2D_DESC desc{.Width = width,
+                                  .Height = height,
+                                  .MipLevels = 1,
+                                  .ArraySize = 1,
+                                  .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                  .SampleDesc = {.Count = 1, .Quality = 0},
+                                  .Usage = D3D11_USAGE_DEFAULT,
+                                  .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                                  .CPUAccessFlags = 0,
+                                  .MiscFlags = 0};
   ComPtr<ID3D11Texture2D> texture;
   HRESULT hr = device->CreateTexture2D(&desc, nullptr, &texture);
   if (SUCCEEDED(hr)) hr = device->CreateRenderTargetView(texture.Get(), nullptr, &out.target);
@@ -349,7 +362,7 @@ HRESULT CreatePipeline(Game& game, ShaderNames& names) {
   if (SUCCEEDED(hr)) hr = Compile("depth_main", "ps_5_0", depthCode);
   if (SUCCEEDED(hr)) hr = Compile("taa_main", "ps_5_0", taaCode);
   if (FAILED(hr)) return hr;
-  names = {Fingerprint(pixelCode.Get()), Fingerprint(taaCode.Get()), Fingerprint(depthCode.Get())};
+  names = {.pixel = Fingerprint(pixelCode.Get()), .taa = Fingerprint(taaCode.Get()), .depth = Fingerprint(depthCode.Get())};
   // The proxy knows ETS2's TAA by fingerprint and reads this game's from the environment with the first pixel shader.
   const std::string taaShaders = names.taa + "," + names.depth;
   SetEnvironmentVariableW(contract::kTaaShadersEnv, std::wstring(taaShaders.begin(), taaShaders.end()).c_str());
@@ -366,11 +379,8 @@ HRESULT CreatePipeline(Game& game, ShaderNames& names) {
   if (SUCCEEDED(hr)) hr = CreateTarget(game.device.Get(), game.taaWidth, game.taaHeight, game.history);
   if (SUCCEEDED(hr)) hr = CreateTarget(game.device.Get(), game.taaWidth, game.taaHeight, game.output);
   if (FAILED(hr)) return hr;
-  D3D11_BUFFER_DESC desc{};
-  desc.ByteWidth = sizeof(kConstants);
-  desc.Usage = D3D11_USAGE_DEFAULT;
-  desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-  const D3D11_SUBRESOURCE_DATA data{kConstants, 0, 0};
+  D3D11_BUFFER_DESC desc{.ByteWidth = sizeof(kConstants), .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+  const D3D11_SUBRESOURCE_DATA data{.pSysMem = kConstants, .SysMemPitch = 0, .SysMemSlicePitch = 0};
   if (FAILED(hr = game.device->CreateBuffer(&desc, &data, &game.constants))) return hr;
   desc.ByteWidth = 4096;
   desc.Usage = D3D11_USAGE_DYNAMIC;
@@ -390,14 +400,13 @@ bool WaitForLog(std::span<const std::string> markers, Game* game) {
       }
     }
     const std::string log = ReadLog();
-    bool complete = true;
-    for (const std::string& marker : markers) complete = complete && log.find(marker) != std::string::npos;
+    const bool complete = std::ranges::all_of(markers, [&log](const std::string& marker) { return log.contains(marker); });
     if (complete) return true;
     if (std::chrono::steady_clock::now() > deadline) {
       for (const std::string& marker : markers) {
-        if (log.find(marker) == std::string::npos) std::fprintf(stderr, "FAIL: log lacks '%s'\n", marker.c_str());
+        if (!log.contains(marker)) std::println(stderr, "FAIL: log lacks '{}'", marker);
       }
-      std::printf("--- log ---\n%s\n", log.c_str());
+      std::println("--- log ---\n{}", log);
       return false;
     }
     Sleep(10);
@@ -410,8 +419,8 @@ int CheckInputHeldBack(HWND window, IDirectInputDevice8W* keyboard) {
   int failures = 0;
   std::array<BYTE, 256> keys{};
   keyboard->GetDeviceState(static_cast<DWORD>(keys.size()), keys.data());  // not acquired, so it fails, but is seen
-  const std::string read = std::string(contract::kInputRead) + ": keyboard via GetDeviceState";
-  if (!WaitForLog(std::span<const std::string>(&read, 1), nullptr)) failures += Fail("a DirectInput read bypassed the hook");
+  const std::string read = std::format("{}: keyboard via GetDeviceState", contract::kInputRead);
+  if (!WaitForLog(std::span(&read, 1), nullptr)) failures += Fail("a DirectInput read bypassed the hook");
   MSG msg{};
   PostMessageW(window, WM_KEYDOWN, 'W', 0x00110001);
   if (!PeekMessageW(&msg, window, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE) || msg.message != WM_NULL) {
@@ -432,22 +441,22 @@ int CheckCapture(const std::string& pixelShader) {
   }
   if (path.empty()) return Fail("no capture file");
   const std::string capture = ReadFile(path);
-  std::printf("--- capture ---\n%s\n", capture.c_str());
+  std::println("--- capture ---\n{}", capture);
   int failures = 0;
   const std::string expected[] = {"Draw(3,0) ", "ps=" + pixelShader, kConstantsText, pixelShader + ".ps asm"};
   for (const std::string& text : expected) {
-    if (capture.find(text) == std::string::npos) {
-      std::fprintf(stderr, "FAIL: capture lacks '%s'\n", text.c_str());
+    if (!capture.contains(text)) {
+      std::println(stderr, "FAIL: capture lacks '{}'", text);
       ++failures;
     }
   }
   const std::string listing = ReadFile(DataDir() / contract::kShadersDirName / (pixelShader + ".ps.asm"));
-  if (listing.find("ps_5_0") == std::string::npos) failures += Fail("no ps_5_0 disassembly of the captured shader");
+  if (!listing.contains("ps_5_0")) failures += Fail("no ps_5_0 disassembly of the captured shader");
   return failures;
 }
 
 bool DiffersFromClear(const std::array<std::uint8_t, 4>& rgba, int tolerance) {
-  for (int c = 0; c < 3; ++c) {
+  for (std::size_t c = 0; c < kClearBytes.size(); ++c) {
     if (std::abs(static_cast<int>(rgba[c]) - kClearBytes[c]) > tolerance) return true;
   }
   return false;
@@ -460,8 +469,8 @@ bool MenuVisible(Game& game, UINT width, UINT height) {
   }
   const auto inside = game.Pixel(28, 60);
   const auto corner = game.Pixel(width - 4, height - 4);
-  std::printf("%ux%u: menu pixel %d,%d,%d; corner %d,%d,%d\n", width, height, inside[0], inside[1], inside[2], corner[0],
-              corner[1], corner[2]);
+  std::println("{}x{}: menu pixel {},{},{}; corner {},{},{}", width, height, inside[0], inside[1], inside[2], corner[0],
+               corner[1], corner[2]);
   return DiffersFromClear(inside, 10) && !DiffersFromClear(corner, 1);
 }
 
@@ -470,10 +479,8 @@ bool MenuVisible(Game& game, UINT width, UINT height) {
 int wmain(int argc, wchar_t** argv) {
   const bool hardware = argc > 1 && std::wstring_view(argv[1]) == L"--hw";
 
-  WNDCLASSW windowClass{};
-  windowClass.lpfnWndProc = DefWindowProcW;
-  windowClass.hInstance = GetModuleHandleW(nullptr);
-  windowClass.lpszClassName = L"ets2dlss_fake_game";
+  const WNDCLASSW windowClass{
+      .lpfnWndProc = DefWindowProcW, .hInstance = GetModuleHandleW(nullptr), .lpszClassName = L"ets2dlss_fake_game"};
   RegisterClassW(&windowClass);
   HWND window = CreateWindowExW(0, windowClass.lpszClassName, L"fake game", WS_OVERLAPPEDWINDOW, 0, 0, 640, 360, nullptr,
                                 nullptr, windowClass.hInstance, nullptr);
@@ -503,16 +510,13 @@ int wmain(int argc, wchar_t** argv) {
       FAILED(hr = deviceAdapter->GetParent(IID_PPV_ARGS(&factory)))) {
     return Fail("reach the DXGI factory", hr);
   }
-  DXGI_SWAP_CHAIN_DESC desc{};
-  desc.BufferDesc.Width = 640;
-  desc.BufferDesc.Height = 360;
-  desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-  desc.SampleDesc.Count = 1;
-  desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-  desc.BufferCount = 2;
-  desc.OutputWindow = window;
-  desc.Windowed = TRUE;
-  desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+  DXGI_SWAP_CHAIN_DESC desc{.BufferDesc = {.Width = 640, .Height = 360, .Format = DXGI_FORMAT_R8G8B8A8_UNORM},
+                            .SampleDesc = {.Count = 1, .Quality = 0},
+                            .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                            .BufferCount = 2,
+                            .OutputWindow = window,
+                            .Windowed = TRUE,
+                            .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL};
   if (FAILED(hr = factory->CreateSwapChain(game.device.Get(), &desc, &game.swapChain))) return Fail("CreateSwapChain", hr);
 
   // The renderer runs before input exists.
@@ -627,11 +631,11 @@ int wmain(int argc, wchar_t** argv) {
     int frames = 0;
     while (std::chrono::steady_clock::now() < end && SUCCEEDED(hr = game.Frame())) ++frames;
     const HRESULT removed = game.device->GetDeviceRemovedReason();
-    std::printf("%d frames with DLSS on; last Present 0x%08lX, device removed reason 0x%08lX\n", frames,
-                static_cast<unsigned long>(hr), static_cast<unsigned long>(removed));
+    std::println("{} frames with DLSS on; last Present 0x{:08X}, device removed reason 0x{:08X}", frames,
+                 static_cast<unsigned long>(hr), static_cast<unsigned long>(removed));
     if (FAILED(hr) || FAILED(removed)) failures += Fail("the device was lost while DLSS ran", FAILED(removed) ? removed : hr);
   }
 
-  std::printf("--- log ---\n%s\n", ReadLog().c_str());
+  std::println("--- log ---\n{}", ReadLog());
   return failures == 0 ? 0 : 1;
 }

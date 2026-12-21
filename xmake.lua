@@ -1,5 +1,5 @@
 set_project("ets2dlss")
-local project_version = "0.2.0"
+local project_version = "0.3.0"
 set_version(project_version)
 
 set_allowedplats("windows")
@@ -10,7 +10,8 @@ set_defaultmode("releasedbg")
 -- Static CRT: the DLL drops into the game folder without a VC++ redistributable, and it has to
 -- match nvsdk_ngx_s.lib (/MT). Root-level runtimes are passed on to every package too.
 set_runtimes(is_mode("debug") and "MTd" or "MT")
-set_languages("clatest", "cxxlatest")
+-- C++26: xmake passes -std:c++26 to cl where it exists and falls back to -std:c++latest; C stays at the newest (C23).
+set_languages("clatest", "cxx26")
 set_encodings("utf-8")
 set_warnings("allextra")
 add_defines("WIN32_LEAN_AND_MEAN", "NOMINMAX", "UNICODE", "_UNICODE")

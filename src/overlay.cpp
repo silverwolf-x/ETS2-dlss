@@ -16,8 +16,9 @@
 #include <cmath>
 #include <cstddef>
 #include <format>
-#include <iterator>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include "capture.h"
 #include "context_lock.h"
@@ -38,15 +39,15 @@ struct NavKey {
   int vk;
   ImGuiKey key;
 };
-constexpr NavKey kNavKeys[] = {
-    {VK_UP, ImGuiKey_UpArrow},       {VK_DOWN, ImGuiKey_DownArrow}, {VK_LEFT, ImGuiKey_LeftArrow},
-    {VK_RIGHT, ImGuiKey_RightArrow}, {VK_SPACE, ImGuiKey_Space},    {VK_RETURN, ImGuiKey_Enter},
-    {VK_ESCAPE, ImGuiKey_Escape},    {VK_TAB, ImGuiKey_Tab},        {VK_SHIFT, ImGuiMod_Shift},
+constexpr std::array kNavKeys{
+    NavKey{VK_UP, ImGuiKey_UpArrow},       NavKey{VK_DOWN, ImGuiKey_DownArrow}, NavKey{VK_LEFT, ImGuiKey_LeftArrow},
+    NavKey{VK_RIGHT, ImGuiKey_RightArrow}, NavKey{VK_SPACE, ImGuiKey_Space},    NavKey{VK_RETURN, ImGuiKey_Enter},
+    NavKey{VK_ESCAPE, ImGuiKey_Escape},    NavKey{VK_TAB, ImGuiKey_Tab},        NavKey{VK_SHIFT, ImGuiMod_Shift},
 };
-constexpr int kMouseButtons[] = {VK_LBUTTON, VK_RBUTTON};
+constexpr std::array kMouseButtons{VK_LBUTTON, VK_RBUTTON};
 
-constexpr const char* kModeNames[] = {"DLAA（原生分辨率）", "质量", "平衡", "性能", "超级性能"};
-static_assert(std::size(kModeNames) == static_cast<std::size_t>(DlssMode::Count));
+constexpr std::array<const char*, 5> kModeNames{"DLAA（原生分辨率）", "质量", "平衡", "性能", "超级性能"};
+static_assert(kModeNames.size() == static_cast<std::size_t>(std::to_underlying(DlssMode::Count)));
 
 // Render thread only. Leaked on purpose: no COM Release() from static destructors while the process exits.
 struct State {
@@ -54,6 +55,7 @@ struct State {
   HWND window = nullptr;
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> context;
+  ComPtr<ID3D11Multithread> multithread;  // the context's, queried once per device
   bool settingsLoaded = false;
   Settings settings;
   std::string menuKeyName;
@@ -62,8 +64,8 @@ struct State {
   float scale = 1.0f;
   bool menuKeyWasDown = false;
   bool focused = false;
-  std::array<bool, std::size(kNavKeys)> navDown{};
-  std::array<bool, std::size(kMouseButtons)> buttonsDown{};
+  std::array<bool, kNavKeys.size()> navDown{};
+  std::array<bool, kMouseButtons.size()> buttonsDown{};
   ImVec2 cursor{};               // in back buffer pixels
   bool cursorFromMouse = false;  // the DirectInput mouse has moved since the menu opened
   LONGLONG lastFrame = 0;
@@ -102,9 +104,9 @@ std::string KeyName(int vk) {
   const UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC_EX);
   LONG lParam = static_cast<LONG>((scan & 0xFF) << 16);
   if (IsExtended(vk, scan)) lParam |= 1 << 24;
-  wchar_t name[64]{};
-  const int length = GetKeyNameTextW(lParam, name, static_cast<int>(std::size(name)));
-  return length > 0 ? Utf8({name, static_cast<std::size_t>(length)}) : std::format("VK {}", vk);
+  std::array<wchar_t, 64> name{};
+  const int length = GetKeyNameTextW(lParam, name.data(), static_cast<int>(name.size()));
+  return length > 0 ? Utf8({name.data(), static_cast<std::size_t>(length)}) : std::format("VK {}", vk);
 }
 
 // Microsoft YaHei, mapped read-only rather than read into memory: ImGui 1.92 bakes only the glyphs the menu draws, and the
@@ -143,6 +145,7 @@ bool Attach(IDXGISwapChain* swapChain) {
   if (FAILED(swapChain->GetDesc(&desc)) || FAILED(swapChain->GetDevice(IID_PPV_ARGS(&device)))) {
     g.device.Reset();
     g.context.Reset();
+    g.multithread.Reset();
     return false;
   }
   g.window = desc.OutputWindow;
@@ -152,6 +155,7 @@ bool Attach(IDXGISwapChain* swapChain) {
     g.device = std::move(device);
     g.context.Reset();
     g.device->GetImmediateContext(&g.context);
+    g.multithread = MultithreadOf(g.context.Get());
   }
   if (!g.settingsLoaded) {
     g.settingsLoaded = true;
@@ -161,7 +165,7 @@ bool Attach(IDXGISwapChain* swapChain) {
     wchar_t flag[2]{};
     g.openRequested = GetEnvironmentVariableW(contract::kOpenMenuEnv, flag, 2) == 1 && flag[0] == L'1';
     spdlog::info("{} {} ({}); settings: enabled {} mode {} preset {}", contract::kMenuKey, g.menuKeyName,
-                 g.settings.menuKey, g.settings.enabled, static_cast<int>(g.settings.mode), g.settings.preset);
+                 g.settings.menuKey, g.settings.enabled, std::to_underlying(g.settings.mode), g.settings.preset);
   }
   return true;
 }
@@ -203,10 +207,10 @@ void SetOpen(bool open, IDXGISwapChain* swapChain) {
   } else {
     // ImGui gets a release for everything it saw pressed, so nothing is stuck down when the menu reopens.
     ImGuiIO& io = ImGui::GetIO();
-    for (std::size_t i = 0; i < std::size(kNavKeys); ++i) {
+    for (std::size_t i = 0; i < kNavKeys.size(); ++i) {
       if (g.navDown[i]) io.AddKeyEvent(kNavKeys[i].key, false);
     }
-    for (std::size_t i = 0; i < std::size(kMouseButtons); ++i) {
+    for (std::size_t i = 0; i < kMouseButtons.size(); ++i) {
       if (g.buttonsDown[i]) io.AddMouseButtonEvent(static_cast<int>(i), false);
     }
     g.navDown = {};
@@ -245,14 +249,14 @@ void FeedInput(ImGuiIO& io) {
     io.AddMousePosEvent(g.cursor.x, g.cursor.y);
   }
   const unsigned mouse = g_mouseHeld.load(std::memory_order_relaxed) | g_mousePressed.exchange(0, std::memory_order_relaxed);
-  for (std::size_t i = 0; i < std::size(kMouseButtons); ++i) {
+  for (std::size_t i = 0; i < kMouseButtons.size(); ++i) {
     const bool down = KeyDown(kMouseButtons[i]) || ((mouse >> i) & 1u) != 0;
     if (down != g.buttonsDown[i]) {
       g.buttonsDown[i] = down;
       io.AddMouseButtonEvent(static_cast<int>(i), down);
     }
   }
-  for (std::size_t i = 0; i < std::size(kNavKeys); ++i) {
+  for (std::size_t i = 0; i < kNavKeys.size(); ++i) {
     const bool down = KeyDown(kNavKeys[i].vk);
     if (down != g.navDown[i]) {
       g.navDown[i] = down;
@@ -262,10 +266,8 @@ void FeedInput(ImGuiIO& io) {
 }
 
 const char* PresetName(int value) {
-  for (const Preset& preset : kPresets) {
-    if (preset.value == value) return preset.name;
-  }
-  return kPresets[0].name;
+  const auto* const preset = std::ranges::find(kPresets, value, &Preset::value);
+  return preset != std::ranges::end(kPresets) ? preset->name : kPresets[0].name;
 }
 
 void DrawMenu(const DXGI_SWAP_CHAIN_DESC& desc) {
@@ -284,9 +286,8 @@ void DrawMenu(const DXGI_SWAP_CHAIN_DESC& desc) {
     ImGui::Text("DLSS 超分辨率：%s", status.available ? "可用" : status.detail.c_str());
     ImGui::Text("nvngx_dlss.dll：%s", status.dllVersion.c_str());
     const ngx::Size output{desc.BufferDesc.Width, desc.BufferDesc.Height};
-    ngx::Size taa;
-    if (dlss::RenderSize(taa.width, taa.height)) {
-      ImGui::Text("输出 %u×%u → 渲染 %u×%u（游戏 TAA 分辨率）", output.width, output.height, taa.width, taa.height);
+    if (const std::optional<ngx::Size> taa = dlss::RenderSize()) {
+      ImGui::Text("输出 %u×%u → 渲染 %u×%u（游戏 TAA 分辨率）", output.width, output.height, taa->width, taa->height);
     } else if (const ngx::Size render = ngx::OptimalRenderSize(output, g.settings.mode); render.width != 0) {
       ImGui::Text("输出 %u×%u → 渲染 %u×%u", output.width, output.height, render.width, render.height);
     } else {
@@ -297,8 +298,8 @@ void DrawMenu(const DXGI_SWAP_CHAIN_DESC& desc) {
 
     ImGui::SeparatorText("设置");
     bool changed = ImGui::Checkbox("启用 DLSS", &g.settings.enabled);
-    int mode = static_cast<int>(g.settings.mode);
-    if (ImGui::Combo("模式", &mode, kModeNames, static_cast<int>(std::size(kModeNames)))) {
+    int mode = std::to_underlying(g.settings.mode);
+    if (ImGui::Combo("模式", &mode, kModeNames.data(), static_cast<int>(kModeNames.size()))) {
       g.settings.mode = static_cast<DlssMode>(mode);
       changed = true;
     }
@@ -352,7 +353,7 @@ void Render(IDXGISwapChain* swapChain) {
   DXGI_SWAP_CHAIN_DESC desc{};
   if (FAILED(swapChain->GetDesc(&desc))) return;
   // Atomic against the game's render thread: the backend saves the pipeline, draws and puts it back.
-  const ContextLock lock(g.context.Get());
+  const ContextLock lock(g.multithread.Get());
   // A fresh view every frame, gone before Present returns: a view kept across frames would hold the back buffer and make
   // the game's ResizeBuffers fail.
   ComPtr<ID3D11Texture2D> backBuffer;
@@ -390,16 +391,15 @@ void Render(IDXGISwapChain* swapChain) {
   ImGui::Render();
 
   // The backend saves and restores the rest of the pipeline itself; the render targets are ours to put back.
-  ID3D11RenderTargetView* gameTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-  ID3D11DepthStencilView* gameDepth = nullptr;
-  g.context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, gameTargets, &gameDepth);
+  std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> gameTargets{};
+  ComPtr<ID3D11DepthStencilView> gameDepth;
+  g.context->OMGetRenderTargets(static_cast<UINT>(gameTargets.size()), gameTargets.data(), &gameDepth);
   g.context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
   ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-  g.context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, gameTargets, gameDepth);
-  for (ID3D11RenderTargetView* view : gameTargets) {
+  g.context->OMSetRenderTargets(static_cast<UINT>(gameTargets.size()), gameTargets.data(), gameDepth.Get());
+  for (ID3D11RenderTargetView* const view : gameTargets) {
     if (view != nullptr) view->Release();
   }
-  if (gameDepth != nullptr) gameDepth->Release();
 
   if (!g.drawnLogged) {
     g.drawnLogged = true;
@@ -433,7 +433,7 @@ void AddMouseMotion(long dx, long dy) {
 }
 
 void SetMouseButton(unsigned button, bool down) {
-  if (button >= std::size(kMouseButtons)) return;
+  if (button >= kMouseButtons.size()) return;
   const unsigned bit = 1u << button;
   if (down) {
     g_mouseHeld.fetch_or(bit, std::memory_order_relaxed);

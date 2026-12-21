@@ -38,6 +38,7 @@ const std::array<StageCalls, 6> kStageCalls{{
      &ID3D11DeviceContext::CSGetSamplers, &ID3D11DeviceContext::CSSetSamplers, &ID3D11DeviceContext1::CSGetConstantBuffers1,
      &ID3D11DeviceContext1::CSSetConstantBuffers1, &ID3D11DeviceContext::CSSetConstantBuffers},
 }};
+constexpr std::size_t kComputeStage = 5;
 
 // UAV initial counts that leave append/consume counters as they are, for up to D3D11_1_UAV_SLOT_COUNT slots.
 constexpr std::array<UINT, D3D11_1_UAV_SLOT_COUNT> kKeepCounts = [] {
@@ -58,6 +59,25 @@ std::array<T*, N> Raw(const std::array<ComPtr<T>, N>& refs) {
   std::array<T*, N> raw{};
   for (std::size_t i = 0; i < N; ++i) raw[i] = refs[i].Get();
   return raw;
+}
+
+// One constant buffer slot back as it was. One invalid offset or count makes Set*ConstantBuffers1 drop the whole call,
+// and a buffer the game bound without offsets reads back with an unspecified count: those go back through the plain
+// call, which binds the buffer from its start. An empty slot goes back empty.
+void RestoreConstantBuffer(ID3D11DeviceContext1* context, const StageCalls& calls, UINT slot, ID3D11Buffer* buffer,
+                           UINT first, UINT count) {
+  if (buffer == nullptr) {
+    (context->*calls.setPlainBuffers)(slot, 1, &buffer);
+    return;
+  }
+  D3D11_BUFFER_DESC desc{};
+  buffer->GetDesc(&desc);
+  const UINT constants = desc.ByteWidth / 16;
+  if (first % 16 == 0 && count >= 16 && count % 16 == 0 && count <= constants && first <= constants - count) {
+    (context->*calls.setBuffers)(slot, 1, &buffer, &first, &count);
+  } else {
+    (context->*calls.setPlainBuffers)(slot, 1, &buffer);
+  }
 }
 
 }  // namespace
@@ -120,6 +140,8 @@ StateGuard::~StateGuard() { Restore(); }
 // Outputs first: binding them unbinds any of the same resources left bound as inputs, and the inputs that follow are
 // the game's own, which never clash with its outputs.
 void StateGuard::Restore() {
+  if (restored_) return;
+  restored_ = true;
   context_->CSSetUnorderedAccessViews(0, uavCount_, Raw(computeUavs_).data(), kKeepCounts.data());
   UINT targetCount = 0;
   for (UINT i = 0; i < kTargets; ++i) {
@@ -136,22 +158,12 @@ void StateGuard::Restore() {
     const Stage& stage = stages_[i];
     (context_->*calls.setViews)(0, kViews, Raw(stage.views).data());
     (context_->*calls.setSamplers)(0, kSamplers, Raw(stage.samplers).data());
-    // Slot by slot: one invalid offset or count makes Set*ConstantBuffers1 drop the whole call, and a buffer the game
-    // bound without offsets reads back with an unspecified count. Those go back through the plain call.
+    // Emptied in one call, then the bound slots one at a time (see RestoreConstantBuffer).
     (context_->*calls.setPlainBuffers)(0, kBuffers, noBuffers.data());
     for (UINT slot = 0; slot < kBuffers; ++slot) {
-      ID3D11Buffer* const buffer = stage.buffers[slot].Get();
-      if (buffer == nullptr) continue;
-      D3D11_BUFFER_DESC desc{};
-      buffer->GetDesc(&desc);
-      const UINT constants = desc.ByteWidth / 16;
-      const UINT first = stage.firstConstants[slot];
-      const UINT count = stage.constantCounts[slot];
-      if (first % 16 == 0 && count >= 16 && count % 16 == 0 && count <= constants && first <= constants - count) {
-        (context_->*calls.setBuffers)(slot, 1, &buffer, &first, &count);
-      } else {
-        (context_->*calls.setPlainBuffers)(slot, 1, &buffer);
-      }
+      if (!stage.buffers[slot]) continue;
+      RestoreConstantBuffer(context_, calls, slot, stage.buffers[slot].Get(), stage.firstConstants[slot],
+                            stage.constantCounts[slot]);
     }
   }
   context_->VSSetShader(vertexShader_.Get(), nullptr, 0);
@@ -172,6 +184,36 @@ void StateGuard::Restore() {
 
   context_->OMSetBlendState(blend_.Get(), blendFactor_.data(), sampleMask_);
   context_->OMSetDepthStencilState(depthStencil_.Get(), stencilRef_);
+}
+
+ComputeBindingGuard::ComputeBindingGuard(ID3D11DeviceContext1* context) : context_(context) {
+  context_->CSGetShader(&shader_, nullptr, nullptr);
+  context_->CSGetShaderResources(0, 1, &view_);
+  std::array<ID3D11UnorderedAccessView*, kUavs> uavs{};
+  context_->CSGetUnorderedAccessViews(0, kUavs, uavs.data());
+  Adopt(uavs_, uavs);
+  context_->CSGetConstantBuffers1(0, 1, &buffer_, &firstConstant_, &constantCount_);
+}
+
+// Outputs first, as in StateGuard::Restore.
+ComputeBindingGuard::~ComputeBindingGuard() {
+  context_->CSSetUnorderedAccessViews(0, kUavs, Raw(uavs_).data(), kKeepCounts.data());
+  ID3D11ShaderResourceView* const view = view_.Get();
+  context_->CSSetShaderResources(0, 1, &view);
+  RestoreConstantBuffer(context_, kStageCalls[kComputeStage], 0, buffer_.Get(), firstConstant_, constantCount_);
+  context_->CSSetShader(shader_.Get(), nullptr, 0);
+}
+
+PixelBindingGuard::PixelBindingGuard(ID3D11DeviceContext* context, UINT viewSlot)
+    : context_(context), viewSlot_(viewSlot) {
+  context_->PSGetShader(&shader_, nullptr, nullptr);
+  context_->PSGetShaderResources(viewSlot_, 1, &view_);
+}
+
+PixelBindingGuard::~PixelBindingGuard() {
+  ID3D11ShaderResourceView* const view = view_.Get();
+  context_->PSSetShaderResources(viewSlot_, 1, &view);
+  context_->PSSetShader(shader_.Get(), nullptr, 0);
 }
 
 }  // namespace ets2dlss

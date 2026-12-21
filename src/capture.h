@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 struct ID3D11DeviceContext;
 struct ID3D11Resource;
@@ -20,7 +21,7 @@ enum class Stage { Vertex, Pixel, Compute };
 enum class Kind { Draw, Dispatch, Copy, Execute };
 
 struct Call {
-  const char* name;
+  std::string_view name;
   Kind kind;
   long long args[5]{};
   int argc = 0;

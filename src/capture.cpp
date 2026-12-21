@@ -9,6 +9,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -16,10 +17,12 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <span>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <system_error>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -32,7 +35,7 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-constexpr const char* kStageNames[] = {"vs", "ps", "cs"};
+constexpr std::array<std::string_view, 3> kStageNames{"vs", "ps", "cs"};
 constexpr UINT kMaxConstantBytes = 1024;  // per buffer: 16 matrices
 
 struct Shader {
@@ -83,11 +86,13 @@ std::uint64_t Fingerprint(const void* bytecode, std::size_t length) {
 namespace {
 
 std::string ShaderName(std::uint64_t hash, Stage stage) {
-  return std::format("{:016x}.{}", hash, kStageNames[static_cast<int>(stage)]);
+  return std::format("{:016x}.{}", hash, kStageNames[static_cast<std::size_t>(std::to_underlying(stage))]);
 }
 
-std::filesystem::path ShaderFile(const std::string& name, const char* extension) {
-  return DataDir() / contract::kShadersDirName / (name + extension);
+std::filesystem::path ShaderFile(std::string_view name, std::string_view extension) {
+  std::string file(name);
+  file += extension;
+  return DataDir() / contract::kShadersDirName / file;
 }
 
 void DumpBytecode(std::uint64_t hash, Stage stage, const void* bytecode, std::size_t length) {
@@ -128,15 +133,15 @@ void DescribeResource(std::string& out, int id, ID3D11Resource* resource) {
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
     Append(out, "r{} tex2d {}x{} f{} mips {} array {} msaa {} usage {} bind 0x{:X} misc 0x{:X}\n", id, desc.Width,
-           desc.Height, static_cast<int>(desc.Format), desc.MipLevels, desc.ArraySize, desc.SampleDesc.Count,
-           static_cast<int>(desc.Usage), desc.BindFlags, desc.MiscFlags);
+           desc.Height, std::to_underlying(desc.Format), desc.MipLevels, desc.ArraySize, desc.SampleDesc.Count,
+           std::to_underlying(desc.Usage), desc.BindFlags, desc.MiscFlags);
   } else if (dimension == D3D11_RESOURCE_DIMENSION_BUFFER && SUCCEEDED(resource->QueryInterface(IID_PPV_ARGS(&buffer)))) {
     D3D11_BUFFER_DESC desc{};
     buffer->GetDesc(&desc);
     Append(out, "r{} buffer {} bytes usage {} bind 0x{:X} misc 0x{:X} stride {}\n", id, desc.ByteWidth,
-           static_cast<int>(desc.Usage), desc.BindFlags, desc.MiscFlags, desc.StructureByteStride);
+           std::to_underlying(desc.Usage), desc.BindFlags, desc.MiscFlags, desc.StructureByteStride);
   } else {
-    Append(out, "r{} dimension {}\n", id, static_cast<int>(dimension));
+    Append(out, "r{} dimension {}\n", id, std::to_underlying(dimension));
   }
 }
 
@@ -166,7 +171,7 @@ void AppendViews(Recording& r, const char* label, const Bound<View, N>& views) {
     ComPtr<ID3D11Resource> resource;
     view->GetResource(&resource);
     if (!list.empty()) list += ' ';
-    Append(list, "{}:r{}/f{}", slot, ResourceId(r, resource.Get()), static_cast<int>(desc.Format));
+    Append(list, "{}:r{}/f{}", slot, ResourceId(r, resource.Get()), std::to_underlying(desc.Format));
   }
   if (!list.empty()) Append(r.calls, " {}=[{}]", label, list);
 }
@@ -335,9 +340,10 @@ void Record(ID3D11DeviceContext* context, const Call& call) {
     if (g_recording != nullptr) {
       Recording& r = *g_recording;
       Append(r.calls, "#{} {}(", r.count++, call.name);
-      for (int i = 0; i < call.argc; ++i) {
-        if (i != 0) r.calls += ',';
-        Append(r.calls, "{}", call.args[i]);
+      for (bool first = true; const long long arg : std::span(call.args).first(static_cast<std::size_t>(call.argc))) {
+        if (!first) r.calls += ',';
+        first = false;
+        Append(r.calls, "{}", arg);
       }
       r.calls += ')';
       if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) r.calls += " deferred";
@@ -368,7 +374,7 @@ void AfterPresent(IDXGISwapChain* swapChain) {
   Append(recording->header,
          "# ets2dlss {} frame capture: one frame, Present to Present\n# swapchain {}x{} f{}\n"
          "# formats are DXGI_FORMAT values; rN are resources, numbered as first seen\n",
-         ETS2DLSS_VERSION, desc.BufferDesc.Width, desc.BufferDesc.Height, static_cast<int>(desc.BufferDesc.Format));
+         ETS2DLSS_VERSION, desc.BufferDesc.Width, desc.BufferDesc.Height, std::to_underlying(desc.BufferDesc.Format));
   {
     std::scoped_lock lock(g_recordMutex);
     g_recording = recording.release();

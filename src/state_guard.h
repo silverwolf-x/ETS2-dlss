@@ -8,8 +8,9 @@
 
 namespace ets2dlss {
 
-// The immediate context's pipeline state as the game left it: taken on construction, put back by Restore() and again
-// on destruction. Restore() can run any number of times; every slot, empty ones included, gets the captured value.
+// The immediate context's whole pipeline state as the game left it: taken on construction and put back exactly once,
+// by Restore() or, if that never ran, by the destructor. Every slot, empty ones included, gets the captured value.
+// About 40 Get calls and as many Set calls: kept for the one call whose bindings we cannot know (NGX's evaluate).
 class StateGuard {
  public:
   explicit StateGuard(ID3D11DeviceContext1* context);
@@ -17,6 +18,7 @@ class StateGuard {
   StateGuard(const StateGuard&) = delete;
   StateGuard& operator=(const StateGuard&) = delete;
 
+  // Puts the state back; later calls, and the destructor, do nothing.
   void Restore();
 
  private:
@@ -43,6 +45,7 @@ class StateGuard {
   };
 
   ID3D11DeviceContext1* context_;
+  bool restored_ = false;
   UINT uavCount_ = kBaseUavs;  // UAV slots the device has: kUavs at feature level 11_1 and up, kBaseUavs below
   std::array<Stage, kStages> stages_;
   Microsoft::WRL::ComPtr<ID3D11VertexShader> vertexShader_;
@@ -73,6 +76,42 @@ class StateGuard {
   Refs<ID3D11Buffer, kVertexBuffers> vertexBuffers_;
   std::array<UINT, kVertexBuffers> strides_{};
   std::array<UINT, kVertexBuffers> offsets_{};
+};
+
+// The compute bindings our inputs pass replaces, and nothing else: CS shader, t0, u0-u1 and b0 with its offset. Saved
+// on construction, put back on destruction: five Get calls and five Set calls.
+class ComputeBindingGuard {
+ public:
+  explicit ComputeBindingGuard(ID3D11DeviceContext1* context);
+  ~ComputeBindingGuard();
+  ComputeBindingGuard(const ComputeBindingGuard&) = delete;
+  ComputeBindingGuard& operator=(const ComputeBindingGuard&) = delete;
+
+ private:
+  static constexpr UINT kUavs = 2;
+
+  ID3D11DeviceContext1* context_;
+  Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader_;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view_;
+  std::array<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>, kUavs> uavs_;
+  Microsoft::WRL::ComPtr<ID3D11Buffer> buffer_;
+  UINT firstConstant_ = 0;
+  UINT constantCount_ = 0;
+};
+
+// The pixel bindings the resolve draw replaces: the PS shader and one SRV slot. Two Get calls, two Set calls.
+class PixelBindingGuard {
+ public:
+  PixelBindingGuard(ID3D11DeviceContext* context, UINT viewSlot);
+  ~PixelBindingGuard();
+  PixelBindingGuard(const PixelBindingGuard&) = delete;
+  PixelBindingGuard& operator=(const PixelBindingGuard&) = delete;
+
+ private:
+  ID3D11DeviceContext* context_;
+  UINT viewSlot_;
+  Microsoft::WRL::ComPtr<ID3D11PixelShader> shader_;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view_;
 };
 
 }  // namespace ets2dlss

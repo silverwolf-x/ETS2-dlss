@@ -3,9 +3,10 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <string>
-#include <iterator>
 #include <string_view>
+#include <utility>
 
 #include "contract.h"
 #include "runtime.h"
@@ -15,11 +16,21 @@ namespace {
 
 // The Win32 profile API: no parser to ship, and the file stays hand-editable.
 constexpr const wchar_t* kSection = contract::kSettingsSection;
+constexpr const wchar_t* kEnabledKey = L"Enabled";
+constexpr const wchar_t* kModeKey = L"Mode";
+constexpr const wchar_t* kPresetKey = L"Preset";
+constexpr const wchar_t* kMenuKeyKey = L"MenuKey";
+constexpr const wchar_t* kInvertJitterKey = L"InvertJitter";
+constexpr const wchar_t* kDlssSkipKey = L"DlssSkip";
 
 std::wstring SettingsPath() { return (DataDir() / contract::kSettingsFileName).wstring(); }
 
 int ReadInt(const std::wstring& path, const wchar_t* key, int fallback) {
   return static_cast<int>(GetPrivateProfileIntW(kSection, key, fallback, path.c_str()));
+}
+
+bool ReadBool(const std::wstring& path, const wchar_t* key, bool fallback) {
+  return ReadInt(path, key, fallback ? 1 : 0) != 0;
 }
 
 void WriteInt(const std::wstring& path, const wchar_t* key, int value) {
@@ -36,31 +47,32 @@ Settings LoadSettings() {
     return defaults;
   }
   Settings settings;
-  settings.enabled = ReadInt(path, L"Enabled", defaults.enabled ? 1 : 0) != 0;
-  const int mode = ReadInt(path, L"Mode", static_cast<int>(defaults.mode));
-  settings.mode = mode >= 0 && mode < static_cast<int>(DlssMode::Count) ? static_cast<DlssMode>(mode) : defaults.mode;
-  const int preset = ReadInt(path, L"Preset", defaults.preset);
-  settings.preset =
-      std::ranges::any_of(kPresets, [preset](const Preset& known) { return known.value == preset; }) ? preset : defaults.preset;
-  const int key = ReadInt(path, L"MenuKey", defaults.menuKey);
+  settings.enabled = ReadBool(path, kEnabledKey, defaults.enabled);
+  const int mode = ReadInt(path, kModeKey, std::to_underlying(defaults.mode));
+  settings.mode = mode >= 0 && mode < std::to_underlying(DlssMode::Count) ? static_cast<DlssMode>(mode) : defaults.mode;
+  const int preset = ReadInt(path, kPresetKey, defaults.preset);
+  settings.preset = std::ranges::contains(kPresets, preset, &Preset::value) ? preset : defaults.preset;
+  const int key = ReadInt(path, kMenuKeyKey, defaults.menuKey);
   settings.menuKey = key > 0 && key < 256 ? key : defaults.menuKey;
-  settings.dumpShaders = ReadInt(path, contract::kDumpShadersKey, defaults.dumpShaders ? 1 : 0) != 0;
-  settings.invertJitter = ReadInt(path, L"InvertJitter", defaults.invertJitter ? 1 : 0) != 0;
-  wchar_t skip[64]{};
-  GetPrivateProfileStringW(kSection, L"DlssSkip", L"", skip, static_cast<DWORD>(std::size(skip)), path.c_str());
-  const std::wstring_view skipText(skip);
-  settings.dlssSkip = {skipText.contains(L"inputs"), skipText.contains(L"ngx"), skipText.contains(L"resolve")};
+  settings.dumpShaders = ReadBool(path, contract::kDumpShadersKey, defaults.dumpShaders);
+  settings.invertJitter = ReadBool(path, kInvertJitterKey, defaults.invertJitter);
+  std::array<wchar_t, 64> skip{};
+  GetPrivateProfileStringW(kSection, kDlssSkipKey, L"", skip.data(), static_cast<DWORD>(skip.size()), path.c_str());
+  const std::wstring_view skipText(skip.data());
+  settings.dlssSkip = {.inputs = skipText.contains(L"inputs"),
+                       .ngx = skipText.contains(L"ngx"),
+                       .resolve = skipText.contains(L"resolve")};
   return settings;
 }
 
 void SaveSettings(const Settings& settings) {
   const std::wstring path = SettingsPath();
-  WriteInt(path, L"Enabled", settings.enabled ? 1 : 0);
-  WriteInt(path, L"Mode", static_cast<int>(settings.mode));
-  WriteInt(path, L"Preset", settings.preset);
-  WriteInt(path, L"MenuKey", settings.menuKey);
+  WriteInt(path, kEnabledKey, settings.enabled ? 1 : 0);
+  WriteInt(path, kModeKey, std::to_underlying(settings.mode));
+  WriteInt(path, kPresetKey, settings.preset);
+  WriteInt(path, kMenuKeyKey, settings.menuKey);
   WriteInt(path, contract::kDumpShadersKey, settings.dumpShaders ? 1 : 0);
-  WriteInt(path, L"InvertJitter", settings.invertJitter ? 1 : 0);
+  WriteInt(path, kInvertJitterKey, settings.invertJitter ? 1 : 0);
 }
 
 }  // namespace ets2dlss
