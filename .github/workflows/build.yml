@@ -28,12 +28,9 @@ jobs:
           package-cache: true
           build-cache: true
 
+      # pwsh, not bash: under Git Bash xmake detects the platform as msys.
       - name: Build and test
-        shell: bash
-        run: |
-          xmake g --theme=plain
-          xmake -y
-          xmake test
+        run: xmake g --theme=plain && xmake -y && xmake test
 
       - uses: actions/upload-artifact@main
         if: always()
