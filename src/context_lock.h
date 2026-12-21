@@ -7,11 +7,16 @@ namespace ets2dlss {
 
 // ETS2 draws on a render thread and presents on its main thread. While a ContextLock lives, our calls on the immediate
 // context, NGX's included, run as one block: with multithread protection on, the other thread's Present and draws wait
-// until it ends. With it off, the game keeps its threads apart itself, and this changes nothing.
+// until it ends. With it off, the game keeps its threads apart itself, and the lock is not taken at all.
 class ContextLock {
  public:
   explicit ContextLock(ID3D11DeviceContext* context) {
-    if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&lock_)))) lock_->Enter();
+    if (FAILED(context->QueryInterface(IID_PPV_ARGS(&lock_)))) return;
+    if (lock_->GetMultithreadProtected() == FALSE) {
+      lock_.Reset();
+      return;
+    }
+    lock_->Enter();
   }
   ~ContextLock() {
     if (lock_) lock_->Leave();

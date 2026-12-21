@@ -39,9 +39,9 @@ const std::array<StageCalls, 6> kStageCalls{{
      &ID3D11DeviceContext1::CSSetConstantBuffers1, &ID3D11DeviceContext::CSSetConstantBuffers},
 }};
 
-// UAV initial counts that leave append/consume counters as they are.
-constexpr std::array<UINT, D3D11_PS_CS_UAV_REGISTER_COUNT> kKeepCounts = [] {
-  std::array<UINT, D3D11_PS_CS_UAV_REGISTER_COUNT> counts{};
+// UAV initial counts that leave append/consume counters as they are, for up to D3D11_1_UAV_SLOT_COUNT slots.
+constexpr std::array<UINT, D3D11_1_UAV_SLOT_COUNT> kKeepCounts = [] {
+  std::array<UINT, D3D11_1_UAV_SLOT_COUNT> counts{};
   counts.fill(UINT_MAX);
   return counts;
 }();
@@ -63,6 +63,10 @@ std::array<T*, N> Raw(const std::array<ComPtr<T>, N>& refs) {
 }  // namespace
 
 StateGuard::StateGuard(ID3D11DeviceContext1* context) : context_(context) {
+  // 64 UAV slots from feature level 11_1 on; asking a device below it for more than its 8 gets the call dropped.
+  ComPtr<ID3D11Device> device;
+  context_->GetDevice(&device);
+  uavCount_ = device && device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1 ? kUavs : kBaseUavs;
   for (std::size_t i = 0; i < kStages; ++i) {
     const StageCalls& calls = kStageCalls[i];
     Stage& stage = stages_[i];
@@ -84,10 +88,10 @@ StateGuard::StateGuard(ID3D11DeviceContext1* context) : context_(context) {
   context_->CSGetShader(&computeShader_, nullptr, nullptr);
 
   std::array<ID3D11UnorderedAccessView*, kUavs> uavs{};
-  context_->CSGetUnorderedAccessViews(0, kUavs, uavs.data());
+  context_->CSGetUnorderedAccessViews(0, uavCount_, uavs.data());
   Adopt(computeUavs_, uavs);
   uavs = {};
-  context_->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, kUavs, uavs.data());
+  context_->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, uavCount_, uavs.data());
   Adopt(pixelUavs_, uavs);
   std::array<ID3D11RenderTargetView*, kTargets> targets{};
   context_->OMGetRenderTargets(kTargets, targets.data(), &depthTarget_);
@@ -116,7 +120,7 @@ StateGuard::~StateGuard() { Restore(); }
 // Outputs first: binding them unbinds any of the same resources left bound as inputs, and the inputs that follow are
 // the game's own, which never clash with its outputs.
 void StateGuard::Restore() {
-  context_->CSSetUnorderedAccessViews(0, kUavs, Raw(computeUavs_).data(), kKeepCounts.data());
+  context_->CSSetUnorderedAccessViews(0, uavCount_, Raw(computeUavs_).data(), kKeepCounts.data());
   UINT targetCount = 0;
   for (UINT i = 0; i < kTargets; ++i) {
     if (targets_[i]) targetCount = i + 1;
@@ -124,7 +128,7 @@ void StateGuard::Restore() {
   const auto targets = Raw(targets_);
   const auto uavs = Raw(pixelUavs_);
   context_->OMSetRenderTargetsAndUnorderedAccessViews(targetCount, targets.data(), depthTarget_.Get(), targetCount,
-                                                      kUavs - targetCount, uavs.data() + targetCount, kKeepCounts.data());
+                                                      uavCount_ - targetCount, uavs.data() + targetCount, kKeepCounts.data());
 
   const std::array<ID3D11Buffer*, kBuffers> noBuffers{};
   for (std::size_t i = 0; i < kStages; ++i) {

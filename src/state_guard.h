@@ -26,7 +26,8 @@ class StateGuard {
   static constexpr UINT kViews = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
   static constexpr UINT kSamplers = D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
   static constexpr UINT kBuffers = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
-  static constexpr UINT kUavs = D3D11_PS_CS_UAV_REGISTER_COUNT;
+  static constexpr UINT kUavs = D3D11_1_UAV_SLOT_COUNT;
+  static constexpr UINT kBaseUavs = D3D11_PS_CS_UAV_REGISTER_COUNT;
   static constexpr UINT kTargets = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
   static constexpr UINT kVertexBuffers = D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
   static constexpr UINT kRects = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
@@ -42,6 +43,7 @@ class StateGuard {
   };
 
   ID3D11DeviceContext1* context_;
+  UINT uavCount_ = kBaseUavs;  // UAV slots the device has: kUavs at feature level 11_1 and up, kBaseUavs below
   std::array<Stage, kStages> stages_;
   Microsoft::WRL::ComPtr<ID3D11VertexShader> vertexShader_;
   Microsoft::WRL::ComPtr<ID3D11HullShader> hullShader_;

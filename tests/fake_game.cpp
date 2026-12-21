@@ -173,6 +173,7 @@ struct Game {
   UINT taaWidth = 640;
   UINT taaHeight = 360;
   TaaRows taaRows = MakeTaaRows(640, 360);
+  int stateFailures = 0;  // mismatches CheckTaaState found
 
   HRESULT Frame() {
     ComPtr<ID3D11Texture2D> backBuffer;
@@ -219,9 +220,56 @@ struct Game {
     context->PSSetShaderResources(1, 1, scene.view.GetAddressOf());
     context->PSSetShader(taaShader.Get(), nullptr, 0);
     context->Draw(3, 0);
+    CheckTaaState();
     ID3D11ShaderResourceView* const unbound[13]{};
     context->PSSetShaderResources(0, 13, unbound);
     context->OMSetRenderTargets(0, nullptr, nullptr);
+  }
+
+  // Right after the TAA draw, which the proxy may have drawn in the game's place: the game's state is as it set it up.
+  void ExpectState(const char* what, void* got, void* expected) {
+    if (got == expected) return;
+    std::fprintf(stderr, "FAIL: state after the TAA draw: %s got %p expected %p\n", what, got, expected);
+    ++stateFailures;
+  }
+  void ExpectState(const char* what, UINT got, UINT expected) {
+    if (got == expected) return;
+    std::fprintf(stderr, "FAIL: state after the TAA draw: %s got %u expected %u\n", what, got, expected);
+    ++stateFailures;
+  }
+  void CheckTaaState() {
+    ComPtr<ID3D11PixelShader> shader;
+    context->PSGetShader(&shader, nullptr, nullptr);
+    ExpectState("pixel shader", shader.Get(), taaShader.Get());
+    ComPtr<ID3D11ShaderResourceView> color;
+    context->PSGetShaderResources(1, 1, &color);
+    ExpectState("PS t1", color.Get(), scene.view.Get());
+    ComPtr<ID3D11Buffer> buffer;
+    UINT first = 0;
+    UINT count = 0;
+    context1->PSGetConstantBuffers1(0, 1, &buffer, &first, &count);
+    ExpectState("PS b0", buffer.Get(), taaConstants.Get());
+    ExpectState("PS b0 first constant", first, kTaaFirstConstant);
+    ExpectState("PS b0 constant count", count, kTaaConstantCount);
+    std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> rawTargets{};
+    ComPtr<ID3D11DepthStencilView> depthTarget;
+    context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rawTargets.data(), &depthTarget);
+    std::array<ComPtr<ID3D11RenderTargetView>, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> targets;
+    for (std::size_t i = 0; i < targets.size(); ++i) targets[i].Attach(rawTargets[i]);
+    const std::array<ID3D11RenderTargetView*, 2> expected{output.target.Get(), history.target.Get()};
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+      ExpectState(std::format("RT{}", i).c_str(), targets[i].Get(), i < expected.size() ? expected[i] : nullptr);
+    }
+    ExpectState("DSV", depthTarget.Get(), nullptr);
+    std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports{};
+    UINT viewportCount = static_cast<UINT>(viewports.size());
+    context->RSGetViewports(&viewportCount, viewports.data());
+    ExpectState("viewport count", viewportCount, 1u);
+    ExpectState("viewport width", static_cast<UINT>(viewports[0].Width), taaWidth);
+    ExpectState("viewport height", static_cast<UINT>(viewports[0].Height), taaHeight);
+    D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    context->IAGetPrimitiveTopology(&topology);
+    ExpectState("topology", static_cast<UINT>(topology), static_cast<UINT>(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST));
   }
 
   // One pixel of the current back buffer. FLIP_SEQUENTIAL keeps what was presented two frames ago, menu included,
@@ -558,7 +606,11 @@ int wmain(int argc, wchar_t** argv) {
   };
   if (!WaitForLog(milestones, &game)) return 1;
 
-  int failures = CheckCapture(shaders.pixel);
+  // One more frame, now that DLSS has had its go at the TAA: every TAA draw so far must have left the game's state alone.
+  hr = game.Frame();
+  int failures = FAILED(hr) ? Fail("Present after the milestones", hr) : 0;
+  if (game.stateFailures != 0) failures += Fail("the game's state changed across the TAA draw");
+  failures += CheckCapture(shaders.pixel);
   failures += CheckInputHeldBack(window, keyboard.Get());
   if (!MenuVisible(game, 640, 360)) failures += Fail("menu not on the back buffer");
   // Like the game on a mode change: the proxy must hold no reference to the back buffer.

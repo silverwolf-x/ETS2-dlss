@@ -284,8 +284,10 @@ void DrawMenu(const DXGI_SWAP_CHAIN_DESC& desc) {
     ImGui::Text("DLSS 超分辨率：%s", status.available ? "可用" : status.detail.c_str());
     ImGui::Text("nvngx_dlss.dll：%s", status.dllVersion.c_str());
     const ngx::Size output{desc.BufferDesc.Width, desc.BufferDesc.Height};
-    const ngx::Size render = ngx::OptimalRenderSize(output, g.settings.mode);
-    if (render.width != 0) {
+    ngx::Size taa;
+    if (dlss::RenderSize(taa.width, taa.height)) {
+      ImGui::Text("输出 %u×%u → 渲染 %u×%u（游戏 TAA 分辨率）", output.width, output.height, taa.width, taa.height);
+    } else if (const ngx::Size render = ngx::OptimalRenderSize(output, g.settings.mode); render.width != 0) {
       ImGui::Text("输出 %u×%u → 渲染 %u×%u", output.width, output.height, render.width, render.height);
     } else {
       ImGui::Text("输出 %u×%u", output.width, output.height);
@@ -300,7 +302,7 @@ void DrawMenu(const DXGI_SWAP_CHAIN_DESC& desc) {
       g.settings.mode = static_cast<DlssMode>(mode);
       changed = true;
     }
-    ImGui::TextDisabled("超分模式还没接入：DLSS 目前按游戏的渲染分辨率做 DLAA，渲染分辨率由游戏的缩放设置决定。");
+    ImGui::TextDisabled("超分模式还没接入：DLSS 目前按游戏 TAA 的分辨率做 DLAA，这里选的模式还不起作用。");
     if (ImGui::BeginCombo("预设", PresetName(g.settings.preset))) {
       for (const Preset& preset : kPresets) {
         if (ImGui::Selectable(preset.name, preset.value == g.settings.preset)) {

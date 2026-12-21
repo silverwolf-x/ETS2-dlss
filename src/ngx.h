@@ -10,7 +10,7 @@ struct ID3D11Resource;
 
 namespace ets2dlss::ngx {
 
-// Written once by Init on the render thread, read there by the menu.
+// Written by Init, read by the menu.
 struct Status {
   bool initialized = false;  // NVSDK_NGX_D3D11_Init succeeded
   bool available = false;    // DLSS Super Resolution can run on this GPU and driver
@@ -19,7 +19,8 @@ struct Status {
   std::string dllVersion;    // nvngx_dlss.dll next to dinput8.dll
 };
 
-// Initialises NGX on the game's device and records whether DLSS Super Resolution can run.
+// Initialises NGX on the game's device and records whether DLSS Super Resolution can run. Again with the same device it
+// does nothing; with another (the game rebuilt its device) it shuts NGX down on the old one first and starts over.
 void Init(ID3D11Device* device);
 const Status& GetStatus();
 

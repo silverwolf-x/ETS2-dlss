@@ -34,6 +34,8 @@ NVSDK_NGX_Handle* g_feature = nullptr;
 Size g_featureSize;
 int g_featurePreset = 0;
 NVSDK_NGX_Result g_lastError = NVSDK_NGX_Result_Success;
+// The device Init last ran on, whether NGX came up on it or not.
+Microsoft::WRL::ComPtr<ID3D11Device> g_device;
 
 void NVSDK_CONV OnNgxLog(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {
   std::string_view text(message != nullptr ? message : "");
@@ -128,9 +130,32 @@ bool CreateFeature(ID3D11DeviceContext* context, Size size, int preset) {
   return true;
 }
 
+// Lets go of everything NGX holds for g_device, so that Init can start over on another device.
+void Shutdown() {
+  ReleaseFeature();
+  if (g_parameters != nullptr) {
+    NVSDK_NGX_D3D11_DestroyParameters(g_parameters);
+    g_parameters = nullptr;
+  }
+  // Capability parameters are the app's to destroy, like allocated ones.
+  if (g_caps != nullptr) {
+    NVSDK_NGX_D3D11_DestroyParameters(g_caps);
+    g_caps = nullptr;
+  }
+  if (g_status.initialized) NVSDK_NGX_D3D11_Shutdown1(g_device.Get());
+  g_device.Reset();
+  g_status = Status{};
+  g_featureSize = {};
+  g_featurePreset = 0;
+  g_lastError = NVSDK_NGX_Result_Success;
+}
+
 }  // namespace
 
 void Init(ID3D11Device* device) {
+  if (device == nullptr || device == g_device.Get()) return;
+  Shutdown();
+  g_device = device;
   g_status.adapter = AdapterName(device);
   g_status.dllVersion = FileVersion(ModuleDir() / L"nvngx_dlss.dll");
   spdlog::info("device: feature level 0x{:X}, adapter '{}', nvngx_dlss.dll {}", static_cast<unsigned>(device->GetFeatureLevel()),
@@ -185,14 +210,16 @@ const Status& GetStatus() { return g_status; }
 Size OptimalRenderSize(Size output, DlssMode mode) {
   if (!g_status.available || g_caps == nullptr || output.width == 0 || output.height == 0) return {};
   // The menu asks every frame it is open; NGX only needs asking when the inputs change.
+  static const NVSDK_NGX_Parameter* lastCaps = nullptr;  // a new device brings new capability parameters
   static Size lastOutput;
   static DlssMode lastMode = DlssMode::Count;
   static Size lastRender;
-  if (output == lastOutput && mode == lastMode) return lastRender;
+  if (g_caps == lastCaps && output == lastOutput && mode == lastMode) return lastRender;
   unsigned width = 0, height = 0, maxWidth = 0, maxHeight = 0, minWidth = 0, minHeight = 0;
   float sharpness = 0.0f;
   const NVSDK_NGX_Result result = NGX_DLSS_GET_OPTIMAL_SETTINGS(g_caps, output.width, output.height, ToPerfQuality(mode), &width,
                                                                 &height, &maxWidth, &maxHeight, &minWidth, &minHeight, &sharpness);
+  lastCaps = g_caps;
   lastOutput = output;
   lastMode = mode;
   lastRender = NVSDK_NGX_FAILED(result) ? Size{} : Size{width, height};

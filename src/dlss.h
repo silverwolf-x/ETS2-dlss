@@ -28,5 +28,7 @@ bool Draw(ID3D11DeviceContext* context, unsigned vertices, unsigned start, DrawF
 void Apply(const Settings& settings);
 // Render thread: one line for the menu.
 std::string StatusText();
+// Any thread: the render size the game's TAA last ran at, once its constants checked out; false until then.
+bool RenderSize(unsigned& width, unsigned& height);
 
 }  // namespace ets2dlss::dlss

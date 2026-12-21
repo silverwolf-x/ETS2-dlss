@@ -46,6 +46,7 @@ constexpr UINT kViewZSlot = 12;
 constexpr UINT kTaaRows = 14;
 constexpr UINT kJitterRow = 8;
 constexpr UINT kSizeRow = 11;
+constexpr UINT kScaleRow = 10;
 constexpr UINT kRowBytes = 16;
 constexpr UINT kGroupSize = 8;  // numthreads below
 
@@ -122,6 +123,8 @@ struct Watched {
 };
 std::array<Watched, 8> g_watched;
 std::array<ComPtr<ID3D11Buffer>, 8> g_watchedRefs;
+std::atomic<std::size_t> g_nextWatched{0};  // the slot the next buffer not yet watched takes, round-robin
+bool g_evictionLogged = false;
 
 std::atomic<bool> g_applied{false};  // Apply has run: the settings below are the ini's
 std::atomic<bool> g_enabled{false};
@@ -137,6 +140,7 @@ struct Pipeline {
   ComPtr<ID3D11PixelShader> resolve;
   bool broken = false;
   ngx::Size size;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;  // of the output texture
   ComPtr<ID3D11Texture2D> depth;
   ComPtr<ID3D11Texture2D> motion;
   ComPtr<ID3D11Texture2D> output;
@@ -160,10 +164,16 @@ std::vector<std::string> g_logged;
 // Also read by the menu, on the thread that presents.
 std::mutex g_statusMutex;
 std::string g_status = "未检测到游戏的 TAA";
+ngx::Size g_renderSize;  // the game's TAA, once its constants matched its colour input
 
 void SetStatus(std::string status) {
   const std::lock_guard lock(g_statusMutex);
   g_status = std::move(status);
+}
+
+void SetRenderSize(ngx::Size size) {
+  const std::lock_guard lock(g_statusMutex);
+  g_renderSize = size;
 }
 
 bool Fallback(std::string reason) {
@@ -202,17 +212,22 @@ bool ReadGuarded(void* out, const void* from, std::size_t size) {
   }
 }
 
-// Where the game last mapped buffer; nullptr until it maps it again after the TAA is first seen reading it.
+// Where the game last mapped buffer; nullptr until it maps it again after the TAA is first seen reading it. A buffer not
+// watched yet takes the next slot in turn, the oldest buffer's once all are taken, so buffers the TAA has moved on from
+// never hold every slot.
 const void* MappedAddress(ID3D11Buffer* buffer) {
-  for (std::size_t i = 0; i < g_watched.size(); ++i) {
-    const ID3D11Resource* const watched = g_watched[i].buffer.load(std::memory_order_acquire);
-    if (watched == buffer) return g_watched[i].data.load(std::memory_order_acquire);
-    if (watched == nullptr) {
-      g_watchedRefs[i] = buffer;
-      g_watched[i].buffer.store(buffer, std::memory_order_release);
-      return nullptr;
-    }
+  for (Watched& watched : g_watched) {
+    if (watched.buffer.load(std::memory_order_acquire) == buffer) return watched.data.load(std::memory_order_acquire);
   }
+  const std::size_t i = g_nextWatched.fetch_add(1, std::memory_order_relaxed) % g_watched.size();
+  if (g_watched[i].buffer.load(std::memory_order_relaxed) != nullptr && !g_evictionLogged) {
+    g_evictionLogged = true;
+    spdlog::info("{}: more than {} constant buffers, watching them in turn", contract::kTaaConstants, g_watched.size());
+  }
+  // Emptied before it names the new buffer, and the old buffer let go only after that.
+  g_watched[i].data.store(nullptr, std::memory_order_release);
+  g_watched[i].buffer.store(buffer, std::memory_order_release);
+  g_watchedRefs[i] = buffer;
   return nullptr;
 }
 
@@ -243,6 +258,14 @@ bool CreatePipeline(ID3D11DeviceContext* context) {
   ngx::ReleaseFeature();
   g = {};
   g.device = device;
+  // A new device: the buffers watched so far were the old one's, and NGX starts over on this one.
+  for (std::size_t i = 0; i < g_watched.size(); ++i) {
+    g_watched[i].data.store(nullptr, std::memory_order_release);
+    g_watched[i].buffer.store(nullptr, std::memory_order_release);
+    g_watchedRefs[i].Reset();
+  }
+  g_nextWatched.store(0, std::memory_order_relaxed);
+  ngx::Init(device.Get());
   ComPtr<ID3DBlob> inputs;
   ComPtr<ID3DBlob> resolve;
   g.broken = !(SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&g.context))) &&
@@ -264,7 +287,7 @@ bool CreatePipeline(ID3D11DeviceContext* context) {
 }
 
 bool CreateTargets(ngx::Size size, DXGI_FORMAT colorFormat) {
-  if (g.size == size) return true;
+  if (g.size == size && g.format == colorFormat) return true;
   g.size = {};
   const auto texture = [size](DXGI_FORMAT format, ComPtr<ID3D11Texture2D>& out) {
     D3D11_TEXTURE2D_DESC desc{};
@@ -289,6 +312,7 @@ bool CreateTargets(ngx::Size size, DXGI_FORMAT colorFormat) {
     return false;
   }
   g.size = size;
+  g.format = colorFormat;
   return true;
 }
 
@@ -312,6 +336,10 @@ bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw) {
   g.context->PSGetConstantBuffers1(0, 1, &constants, &first, &count);
   if (!colorView || !targetView || !constants || count < kTaaRows) return Fallback("TAA 的输入不全");
   const D3D11_TEXTURE2D_DESC colorDesc = TextureDesc(colorView.Get());
+  // The view's format: a typeless texture leaves it to the view. DLSS's output gets the same.
+  D3D11_SHADER_RESOURCE_VIEW_DESC colorViewDesc{};
+  colorView->GetDesc(&colorViewDesc);
+  const DXGI_FORMAT colorFormat = colorViewDesc.Format != DXGI_FORMAT_UNKNOWN ? colorViewDesc.Format : colorDesc.Format;
   const D3D11_TEXTURE2D_DESC targetDesc = TextureDesc(targetView.Get());
   const ngx::Size size{colorDesc.Width, colorDesc.Height};
   if (size.width == 0 || size != ngx::Size{targetDesc.Width, targetDesc.Height}) return Fallback("TAA 的输入输出尺寸不同");
@@ -334,15 +362,26 @@ bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw) {
       !(std::abs(jitterX) <= 1.0f) || !(std::abs(jitterY) <= 1.0f)) {
     return Fallback("TAA 的常量和渲染尺寸对不上");
   }
+  SetRenderSize(size);
   if (!g_constantsLogged) {
     g_constantsLogged = true;
     spdlog::info("{}: render {}x{}, jitter ({:.4f}, {:.4f}) px", contract::kTaaConstants, size.width, size.height, jitterX,
                  jitterY);
   }
+  // The inputs shader and the resolve take the TAA's UV as the colour texture's own: no scaling to a part of it.
+  const std::array<float, 4>& scaleRow = rows[kScaleRow - kJitterRow];
+  if (sizeRow[2] != 1.0f || sizeRow[3] != 1.0f || scaleRow[0] != 1.0f || scaleRow[1] != 1.0f) {
+    return Fallback("TAA 的UV 缩放不是 1");
+  }
   if (!g_viewZ) return Fallback("这一帧没有视图深度");
+  D3D11_SHADER_RESOURCE_VIEW_DESC viewZDesc{};
+  g_viewZ->GetDesc(&viewZDesc);
+  if (viewZDesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || viewZDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+    return Fallback("视图深度的格式不对");
+  }
   const ngx::Status& status = ngx::GetStatus();
   if (!status.available) return Fallback(std::format("DLSS 不可用：{}", status.detail));
-  if (!CreateTargets(size, colorDesc.Format)) return Fallback("建不了 DLSS 的纹理");
+  if (!CreateTargets(size, colorFormat)) return Fallback("建不了 DLSS 的纹理");
 
   ComPtr<ID3D11Resource> color;
   colorView->GetResource(&color);
@@ -407,10 +446,9 @@ void OnPixelShader(const void* bytecode, std::size_t length, ID3D11PixelShader* 
 }
 
 void OnMap(ID3D11DeviceContext* context, ID3D11Resource* resource, void* data) {
+  if (resource == nullptr) return;
   for (Watched& watched : g_watched) {
-    const ID3D11Resource* const buffer = watched.buffer.load(std::memory_order_acquire);
-    if (buffer == nullptr) return;
-    if (buffer != resource) continue;
+    if (watched.buffer.load(std::memory_order_acquire) != resource) continue;
     // A deferred context's mapping belongs to its recording, not to what the immediate context draws with.
     if (context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) watched.data.store(data, std::memory_order_release);
     return;
@@ -454,6 +492,13 @@ void Apply(const Settings& settings) {
 std::string StatusText() {
   const std::lock_guard lock(g_statusMutex);
   return g_status;
+}
+
+bool RenderSize(unsigned& width, unsigned& height) {
+  const std::lock_guard lock(g_statusMutex);
+  width = g_renderSize.width;
+  height = g_renderSize.height;
+  return g_renderSize.width != 0;
 }
 
 }  // namespace ets2dlss::dlss
