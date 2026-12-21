@@ -9,7 +9,9 @@
 #include <MinHook.h>
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <type_traits>
@@ -58,6 +60,12 @@ Hooked<GetDeviceStateFn> g_getDeviceStateW;
 Hooked<GetDeviceStateFn> g_getDeviceStateA;
 Hooked<GetDeviceDataFn> g_getDeviceDataW;
 Hooked<GetDeviceDataFn> g_getDeviceDataA;
+using GetMessageFn = BOOL(WINAPI*)(LPMSG, HWND, UINT, UINT);
+using PeekMessageFn = BOOL(WINAPI*)(LPMSG, HWND, UINT, UINT, UINT);
+Hooked<GetMessageFn> g_getMessageW;
+Hooked<GetMessageFn> g_getMessageA;
+Hooked<PeekMessageFn> g_peekMessageW;
+Hooked<PeekMessageFn> g_peekMessageA;
 Hooked<CreateShaderFn<ID3D11VertexShader>> g_createVertexShader;
 Hooked<CreateShaderFn<ID3D11PixelShader>> g_createPixelShader;
 Hooked<CreateShaderFn<ID3D11ComputeShader>> g_createComputeShader;
@@ -77,7 +85,76 @@ std::mutex g_hookMutex;
 std::once_flag g_firstPresent;
 thread_local int t_presentDepth = 0;
 
-void* VtableEntry(void* object, unsigned slot) { return (*static_cast<void***>(object))[slot]; }
+const IMAGE_NT_HEADERS* NtHeaders(std::uintptr_t base) {
+  const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+  return reinterpret_cast<const IMAGE_NT_HEADERS*>(base + static_cast<std::uintptr_t>(dos->e_lfanew));
+}
+
+HMODULE ModuleOf(const void* address) {
+  HMODULE module = nullptr;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                     static_cast<LPCWSTR>(address), &module);
+  return module;
+}
+
+std::string ModuleName(const void* address) {
+  const HMODULE module = ModuleOf(address);
+  return module != nullptr ? Utf8(ModulePath(module).filename().wstring()) : "no module";
+}
+
+// The pointer a module's file stores at an RVA, relocated to where the module is loaded; 0 if it cannot be read.
+std::uintptr_t StoredPointer(HMODULE module, std::uintptr_t rva) {
+  const auto base = reinterpret_cast<std::uintptr_t>(module);
+  const IMAGE_NT_HEADERS* nt = NtHeaders(base);
+  const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+  const IMAGE_SECTION_HEADER* const end = section + nt->FileHeader.NumberOfSections;
+  while (section != end &&
+         (rva < section->VirtualAddress || rva - section->VirtualAddress + sizeof(std::uintptr_t) > section->SizeOfRawData)) {
+    ++section;
+  }
+  if (section == end) return 0;
+  const HANDLE file = CreateFileW(ModulePath(module).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return 0;
+  const auto readAt = [file](std::uint64_t offset, void* out, DWORD size) {
+    OVERLAPPED at{};
+    at.Offset = static_cast<DWORD>(offset);
+    at.OffsetHigh = static_cast<DWORD>(offset >> 32);
+    DWORD read = 0;
+    return ReadFile(file, out, size, &read, &at) && read == size;
+  };
+  decltype(nt->OptionalHeader.ImageBase) preferred = 0;
+  std::uintptr_t stored = 0;
+  const std::uint64_t headerOffset = reinterpret_cast<std::uintptr_t>(nt) - base;
+  const bool read = readAt(headerOffset + offsetof(IMAGE_NT_HEADERS, OptionalHeader) +
+                               offsetof(IMAGE_OPTIONAL_HEADER, ImageBase),
+                           &preferred, sizeof(preferred)) &&
+                    readAt(rva - section->VirtualAddress + section->PointerToRawData, &stored, sizeof(stored));
+  CloseHandle(file);
+  return read ? stored - static_cast<std::uintptr_t>(preferred) + base : 0;
+}
+
+// A vtable slot, resolved to the function the vtable's own module put there. Another overlay can point the slot at its
+// own code for a while and put it back later (Steam's does so with DirectInput while ETS2 starts), and a hook placed on
+// that code then never runs. A slot pointing outside the vtable's module is read again from the module's file.
+void* VtableEntry(void* object, unsigned slot) {
+  void* const* const vtable = *static_cast<void* const* const*>(object);
+  void* const current = vtable[slot];
+  const HMODULE module = ModuleOf(vtable);
+  if (module == nullptr) return current;
+  const auto base = reinterpret_cast<std::uintptr_t>(module);
+  const std::uintptr_t size = NtHeaders(base)->OptionalHeader.SizeOfImage;
+  if (reinterpret_cast<std::uintptr_t>(current) - base < size) return current;
+  const std::uintptr_t original = StoredPointer(module, reinterpret_cast<std::uintptr_t>(&vtable[slot]) - base);
+  if (original - base >= size) {
+    spdlog::warn("vtable slot {} of {} points into {} and the file gives nothing better; hooking it there", slot,
+                 ModuleName(vtable), ModuleName(current));
+    return current;
+  }
+  spdlog::info("{} {} of {} pointed into {}; hooking the original at {}", contract::kSlotRedirected, slot,
+               ModuleName(vtable), ModuleName(current), reinterpret_cast<void*>(original));
+  return reinterpret_cast<void*>(original);
+}
 
 // Hooks target once. A second, different implementation of the same method is refused: it would
 // need its own trampoline, and sharing slot.original would call the wrong function.
@@ -268,12 +345,25 @@ void ForwardMouse(const DIDEVICEOBJECTDATA& event) {
   }
 }
 
+std::atomic<unsigned> g_readsNoted{0};
+
+// Logs once per method and device type which of the game's reads the menu holds back.
+void NoteRead(unsigned method, BYTE type) {
+  constexpr const char* kMethods[] = {"GetDeviceState", "GetDeviceData"};
+  const bool mouse = type == DI8DEVTYPE_MOUSE;
+  const unsigned bit = 1u << (method * 2 + (mouse ? 1u : 0u));
+  if ((g_readsNoted.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+    spdlog::info("{}: {} via {}", contract::kInputRead, mouse ? "mouse" : "keyboard", kMethods[method]);
+  }
+}
+
 template <Hooked<GetDeviceStateFn>& slot>
 HRESULT STDMETHODCALLTYPE GetDeviceStateDetour(IDirectInputDevice8W* self, DWORD size, void* data) {
   const HRESULT hr = slot.original(self, size, data);
-  if (FAILED(hr) || data == nullptr) return hr;
   const BYTE type = CapturedType(self);
   if (type == 0) return hr;
+  NoteRead(0, type);
+  if (FAILED(hr) || data == nullptr) return hr;
   if (type == DI8DEVTYPE_MOUSE && size >= sizeof(DIMOUSESTATE)) {
     const auto* mouse = static_cast<const DIMOUSESTATE*>(data);
     overlay::AddMouseMotion(mouse->lX, mouse->lY);
@@ -289,9 +379,10 @@ template <Hooked<GetDeviceDataFn>& slot>
 HRESULT STDMETHODCALLTYPE GetDeviceDataDetour(IDirectInputDevice8W* self, DWORD eventSize, DIDEVICEOBJECTDATA* events,
                                               DWORD* count, DWORD flags) {
   const HRESULT hr = slot.original(self, eventSize, events, count, flags);
-  if (FAILED(hr) || events == nullptr || count == nullptr) return hr;
   const BYTE type = CapturedType(self);
   if (type == 0) return hr;
+  NoteRead(1, type);
+  if (FAILED(hr) || events == nullptr || count == nullptr) return hr;
   auto* bytes = reinterpret_cast<std::byte*>(events);
   DWORD kept = 0;
   for (DWORD i = 0; i < *count; ++i) {
@@ -304,6 +395,40 @@ HRESULT STDMETHODCALLTYPE GetDeviceDataDetour(IDirectInputDevice8W* self, DWORD 
   }
   *count = kept;
   return hr;
+}
+
+// ETS2 reads keys from WM_KEYDOWN as well as from DirectInput. While the menu has input, presses, typing and mouse
+// motion reach the game's windows as WM_NULL; releases pass, and so does Alt+F4.
+bool HeldBack(const MSG& msg) {
+  switch (msg.message) {
+    case WM_SYSKEYDOWN:
+      return msg.wParam != VK_F4;
+    case WM_KEYDOWN: case WM_CHAR: case WM_DEADCHAR: case WM_SYSCHAR: case WM_SYSDEADCHAR: case WM_UNICHAR:
+    case WM_MOUSEMOVE: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK:
+    case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void FilterMessage(MSG* msg) {
+  if (msg != nullptr && overlay::CapturingInput() && HeldBack(*msg)) msg->message = WM_NULL;
+}
+
+template <Hooked<GetMessageFn>& slot>
+BOOL WINAPI GetMessageDetour(LPMSG msg, HWND window, UINT first, UINT last) {
+  const BOOL result = slot.original(msg, window, first, last);
+  if (result > 0) FilterMessage(msg);  // 0 is WM_QUIT, -1 an error
+  return result;
+}
+
+template <Hooked<PeekMessageFn>& slot>
+BOOL WINAPI PeekMessageDetour(LPMSG msg, HWND window, UINT first, UINT last, UINT remove) {
+  const BOOL result = slot.original(msg, window, first, last, remove);
+  if (result != FALSE) FilterMessage(msg);
+  return result;
 }
 
 // Every D3D11 device and immediate context, like every DXGI swapchain, shares one implementation of each method:
@@ -424,10 +549,20 @@ void HookDirectInput() {
   }
 }
 
+void HookMessages() {
+  const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+  const auto entry = [user32](const char* name) { return reinterpret_cast<void*>(GetProcAddress(user32, name)); };
+  Hook(g_getMessageW, entry("GetMessageW"), &GetMessageDetour<g_getMessageW>, "GetMessageW");
+  Hook(g_getMessageA, entry("GetMessageA"), &GetMessageDetour<g_getMessageA>, "GetMessageA");
+  Hook(g_peekMessageW, entry("PeekMessageW"), &PeekMessageDetour<g_peekMessageW>, "PeekMessageW");
+  Hook(g_peekMessageA, entry("PeekMessageA"), &PeekMessageDetour<g_peekMessageA>, "PeekMessageA");
+}
+
 DWORD WINAPI InstallThread(void*) {
   capture::SetDumpShaders(LoadSettings().dumpShaders);
   HookGraphics();
   HookDirectInput();
+  HookMessages();
   return 0;
 }
 

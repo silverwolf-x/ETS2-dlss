@@ -22,7 +22,7 @@ dinput8.dll（本项目，放在游戏目录）
  │         ID3D11DeviceContext 的 Draw* / Dispatch* / Copy* / ExecuteCommandList（只在抓帧时记录）
  │         所有 D3D11 设备、立即上下文、DXGI 交换链各自共用一份实现，
  │         所以游戏的对象不管早于还是晚于我们创建都能接管
- ├─ 线程：建一个探针键盘设备 → 挂 IDirectInputDevice8{W,A}::GetDeviceState / GetDeviceData
+ ├─ 线程：建一个探针键盘设备 → 挂 IDirectInputDevice8{W,A}::GetDeviceState / GetDeviceData，及 GetMessage/PeekMessage{W,A}
  ├─ 首次 Present：NGX 初始化（ProjectID + CUSTOM 引擎），记录 DLSS-SR 是否可用
  └─ 每次 Present：轮询菜单热键；菜单打开时用 Dear ImGui 画在后台缓冲上
 ```
@@ -44,8 +44,11 @@ dinput8.dll（本项目，放在游戏目录）
    - `d3dcompiler_47.dll` 延迟加载，没开过菜单就不会载入。
    - 中文字体直接内存映射系统的微软雅黑，不复制进进程；ImGui 1.92 的动态图集只烘焙实际画到的字形。
    - 每帧临时创建后台缓冲的 RTV，Present 返回前释放，不会挡住游戏的 ResizeBuffers。
-   - 输入用轮询，不子类化窗口，所以不依赖游戏用的是哪种输入 API。
-     菜单打开时，DirectInput 读到的键盘、鼠标是空闲状态（方向键、空格不会开动卡车）；方向盘和手柄不拦。
+   - 菜单自己的输入用轮询，不子类化窗口。菜单打开时游戏收不到键鼠（ETS2 两条路都读）：
+     DirectInput 读到的键盘、鼠标是空闲状态；窗口消息里的按下、字符、鼠标移动换成 WM_NULL。
+     松开照常放行，Alt+F4 照常可用；方向盘和手柄不拦。
+   - 钩子打在函数所属模块自己的实现上。Steam 覆盖层在 ETS2 启动时会临时改 DirectInput 的虚表，
+     虚表项指到别的模块时，从该模块的文件里读出原值再挂；否则 Steam 改回虚表后钩子就失效了。
    - 设置用 Win32 自带的 ini API 读写，不引入解析库。
 6. **分析渲染流程不靠 RenderDoc，抓帧做进 DLL 里。** 接管 TAA 时，DLL 每次启动都得自己认出 TAA 着色器，
    这一步本来就要在运行时完成，RenderDoc 只是开发时的捷径。所以识别和分析用的是同一套钩子：

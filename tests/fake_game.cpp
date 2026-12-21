@@ -2,6 +2,8 @@
 // folder) is loaded at runtime. The proxy must still hook the swapchain that already exists, see the shaders created
 // after it, capture a frame, draw its menu (CI has no key to press, so environment variables open the menu and ask for
 // the capture) and leave ResizeBuffers working while the menu is up.
+// Like Steam's overlay while ETS2 starts, it points DirectInput's device methods elsewhere until the proxy has hooked
+// them, then puts them back: the proxy's hooks must still see the reads, and window messages must be held back too.
 //   fake_game.exe        WARP device (CI)
 //   fake_game.exe --hw   high-performance GPU; with nvngx_dlss.dll next to it, the log should show DLSS-SR available=1
 #define DIRECTINPUT_VERSION 0x0800
@@ -30,6 +32,7 @@
 #include <system_error>
 
 #include "contract.h"
+#include "vtbl_slots.h"
 
 using Microsoft::WRL::ComPtr;
 namespace contract = ets2dlss::contract;
@@ -41,6 +44,32 @@ constexpr int kClearBytes[3] = {26, 51, 77};  // kClear as UNORM8, give or take 
 // In the pixel shader's slot 0: the capture must dump these for the full-screen draw.
 constexpr float kConstants[4] = {1.5f, -0.25f, 42.0f, 7.0f};
 constexpr char kConstantsText[] = "1.5 -0.25 42 7";
+
+using CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, void**, IUnknown*);
+using GetDeviceStateFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*, DWORD, void*);
+using GetDeviceDataFn = HRESULT(STDMETHODCALLTYPE*)(IDirectInputDevice8W*, DWORD, DIDEVICEOBJECTDATA*, DWORD*, DWORD);
+GetDeviceStateFn g_realGetDeviceState = nullptr;
+GetDeviceDataFn g_realGetDeviceData = nullptr;
+
+// Stand-ins for an overlay's DirectInput methods: they pass every call on.
+HRESULT STDMETHODCALLTYPE OverlayGetDeviceState(IDirectInputDevice8W* self, DWORD size, void* data) {
+  return g_realGetDeviceState(self, size, data);
+}
+HRESULT STDMETHODCALLTYPE OverlayGetDeviceData(IDirectInputDevice8W* self, DWORD size, DIDEVICEOBJECTDATA* events,
+                                               DWORD* count, DWORD flags) {
+  return g_realGetDeviceData(self, size, events, count, flags);
+}
+
+// Points a vtable slot at a function and returns what it held.
+void* SwapSlot(void* object, unsigned slot, void* function) {
+  void** entry = *static_cast<void***>(object) + slot;
+  DWORD protect = 0;
+  VirtualProtect(entry, sizeof(void*), PAGE_READWRITE, &protect);
+  void* previous = *entry;
+  *entry = function;
+  VirtualProtect(entry, sizeof(void*), protect, &protect);
+  return previous;
+}
 
 // A full-screen triangle in the clear colour: the frame has a draw to capture, and the menu checks still find the clear
 // colour wherever the menu is not.
@@ -207,6 +236,26 @@ bool WaitForLog(std::span<const std::string> markers, Game* game) {
   }
 }
 
+// With the menu open the game's input is held back: DirectInput reads, through the methods put back after the proxy
+// hooked, and key presses in window messages; a key release still gets through.
+int CheckInputHeldBack(HWND window, IDirectInputDevice8W* keyboard) {
+  int failures = 0;
+  std::array<BYTE, 256> keys{};
+  keyboard->GetDeviceState(static_cast<DWORD>(keys.size()), keys.data());  // not acquired, so it fails, but is seen
+  const std::string read = std::string(contract::kInputRead) + ": keyboard via GetDeviceState";
+  if (!WaitForLog(std::span<const std::string>(&read, 1), nullptr)) failures += Fail("a DirectInput read bypassed the hook");
+  MSG msg{};
+  PostMessageW(window, WM_KEYDOWN, 'W', 0x00110001);
+  if (!PeekMessageW(&msg, window, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE) || msg.message != WM_NULL) {
+    failures += Fail("WM_KEYDOWN reached the window with the menu open");
+  }
+  PostMessageW(window, WM_KEYUP, 'W', static_cast<LPARAM>(0xC0110001));
+  if (!PeekMessageW(&msg, window, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE) || msg.message != WM_KEYUP) {
+    failures += Fail("WM_KEYUP held back with the menu open");
+  }
+  return failures;
+}
+
 int CheckCapture(const std::string& pixelShader) {
   std::filesystem::path path;
   std::error_code ignored;
@@ -305,7 +354,23 @@ int wmain(int argc, wchar_t** argv) {
   SetEnvironmentVariableW(contract::kOpenMenuEnv, L"1");
   SetEnvironmentVariableW(contract::kCaptureEnv, L"1");
 
-  HMODULE proxy = LoadLibraryW(L"dinput8.dll");
+  // DirectInput as the proxy forwards to it, loaded first, with its device methods pointed at an overlay's.
+  const HMODULE system = LoadLibraryW(L"\\\\.\\GLOBALROOT\\SystemRoot\\System32\\dinput8.dll");
+  const auto systemCreate = reinterpret_cast<CreateFn>(system != nullptr ? GetProcAddress(system, "DirectInput8Create") : nullptr);
+  ComPtr<IDirectInput8W> earlyInput;
+  ComPtr<IDirectInputDevice8W> earlyKeyboard;
+  if (systemCreate == nullptr ||
+      FAILED(hr = systemCreate(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8W, &earlyInput, nullptr)) ||
+      FAILED(hr = earlyInput->CreateDevice(GUID_SysKeyboard, &earlyKeyboard, nullptr))) {
+    return Fail("DirectInput keyboard before the proxy", hr);
+  }
+  g_realGetDeviceState = reinterpret_cast<GetDeviceStateFn>(
+      SwapSlot(earlyKeyboard.Get(), kSlotDeviceGetDeviceState, reinterpret_cast<void*>(&OverlayGetDeviceState)));
+  g_realGetDeviceData = reinterpret_cast<GetDeviceDataFn>(
+      SwapSlot(earlyKeyboard.Get(), kSlotDeviceGetDeviceData, reinterpret_cast<void*>(&OverlayGetDeviceData)));
+
+  // By path: by name, the loader would hand back the DirectInput already loaded.
+  HMODULE proxy = LoadLibraryW((ExeDir() / L"dinput8.dll").c_str());
   if (proxy == nullptr) return Fail("LoadLibraryW(dinput8.dll)", HRESULT_FROM_WIN32(GetLastError()));
   wchar_t proxyPath[MAX_PATH]{};
   GetModuleFileNameW(proxy, proxyPath, MAX_PATH);
@@ -313,7 +378,6 @@ int wmain(int argc, wchar_t** argv) {
     return Fail("dinput8.dll did not come from the exe folder");
   }
 
-  using CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, void**, IUnknown*);
   const auto create = reinterpret_cast<CreateFn>(GetProcAddress(proxy, "DirectInput8Create"));
   ComPtr<IDirectInput8W> input;
   ComPtr<IDirectInputDevice8W> keyboard;
@@ -322,6 +386,10 @@ int wmain(int argc, wchar_t** argv) {
       FAILED(hr = input->CreateDevice(GUID_SysKeyboard, &keyboard, nullptr))) {
     return Fail("DirectInput keyboard through the proxy", hr);
   }
+  HMODULE forwarded = nullptr;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                     reinterpret_cast<LPCWSTR>(create), &forwarded);
+  if (forwarded != system) return Fail("the proxy forwards to a second DirectInput, so the overlay check would prove nothing");
 
   // The proxy hooks from its own thread. Shaders made once its hooks are in must be seen, though the device is older.
   const std::string hooks[] = {
@@ -330,8 +398,14 @@ int wmain(int argc, wchar_t** argv) {
       std::string(contract::kHooked) + " ID3D11DeviceContext::Draw ",
       std::string(contract::kHooked) + " IDirectInputDevice8W::GetDeviceState ",
       std::string(contract::kHooked) + " IDirectInputDevice8W::GetDeviceData ",
+      std::string(contract::kHooked) + " GetMessageW ",
+      std::string(contract::kHooked) + " PeekMessageW ",
+      std::string(contract::kSlotRedirected) + " ",
   };
   if (!WaitForLog(hooks, nullptr)) return 1;
+  // The overlay puts DirectInput's methods back: from here on reads go straight to DirectInput's own code.
+  SwapSlot(earlyKeyboard.Get(), kSlotDeviceGetDeviceState, reinterpret_cast<void*>(g_realGetDeviceState));
+  SwapSlot(earlyKeyboard.Get(), kSlotDeviceGetDeviceData, reinterpret_cast<void*>(g_realGetDeviceData));
   std::string pixelShader;
   if (FAILED(hr = CreatePipeline(game, pixelShader))) return Fail("shaders and constants for the full-screen draw", hr);
 
@@ -346,6 +420,7 @@ int wmain(int argc, wchar_t** argv) {
   if (!WaitForLog(milestones, &game)) return 1;
 
   int failures = CheckCapture(pixelShader);
+  failures += CheckInputHeldBack(window, keyboard.Get());
   if (!MenuVisible(game, 640, 360)) failures += Fail("menu not on the back buffer");
   // Like the game on a mode change: the proxy must hold no reference to the back buffer.
   game.context->ClearState();

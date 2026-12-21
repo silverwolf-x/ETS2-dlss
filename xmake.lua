@@ -38,7 +38,7 @@ target("ets2dlss")
 -- Integration test: a stand-in game that loads the proxy the way eurotrucks2.exe does.
 target("fake_game")
     set_kind("binary")
-    add_files("tests/fake_game.cpp")
+    add_files("tests/fake_game.cpp", "src/vtbl_slots.c")
     add_includedirs("src")
     add_deps("ets2dlss")
     add_syslinks("d3d11", "dxgi", "dxguid", "d3dcompiler", "user32")
