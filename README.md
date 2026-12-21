@@ -1,5 +1,7 @@
 # ETS2-dlss
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 给 Euro Truck Simulator 2 / American Truck Simulator（DX11）注入 NVIDIA DLSS 超分辨率（DLSS-SR / DLAA）。
 只用 NVIDIA 官方 [DLSS SDK](https://github.com/NVIDIA/DLSS)，不含任何其他 mod 的代码或着色器。
 
@@ -211,3 +213,9 @@ CI 里的 commitlint job 会按 config-conventional 规则检查每个提交。
 - [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS)：NVIDIA RTX SDK License。静态链接 `nvsdk_ngx_s.lib`；`nvngx_dlss.dll` 不随本项目分发
 
 非官方粉丝项目，与 SCS Software、NVIDIA 无关。
+
+## 许可
+
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
+[MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/the-shop/mitnc)，全文见 [LICENSE](LICENSE)。
