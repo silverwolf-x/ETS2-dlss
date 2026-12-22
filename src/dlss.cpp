@@ -30,7 +30,6 @@
 #include "contract.h"
 #include "ngx.h"
 #include "settings.h"
-#include "state_guard.h"
 
 namespace ets2dlss::dlss {
 namespace {
@@ -54,7 +53,8 @@ constexpr UINT kGroupSize = 8;  // numthreads below
 
 // Depth and camera motion for DLSS, per render pixel. Motion is the TAA's own reprojection: the point is rebuilt from
 // view-space depth along the jittered view ray, taken to the previous frame's clip space by rows 0-3, and the jitter
-// added back, which leaves previous minus current un-jittered UV. No dilation: DLSS does its own.
+// added back, which leaves previous minus current un-jittered UV. No dilation: DLSS does its own. The UV scales (rows 10
+// and 11) are left out here and in the resolve: Inspect takes only frames where they are 1.
 constexpr std::string_view kInputsSource = R"(
 cbuffer Taa : register(b0) { float4 c[14]; }
 Texture2D<float4> view : register(t0);
@@ -62,14 +62,13 @@ RWTexture2D<float> depthOut : register(u0);
 RWTexture2D<float2> motionOut : register(u1);
 [numthreads(8, 8, 1)]
 void main(uint2 id : SV_DispatchThreadID) {
-  if (any(float2(id) >= c[11].xy)) return;
   float z = view.Load(int3(id, 0)).w;
   float d = z < 0 ? -z : 65504;
-  float2 uv = (float2(id) + 0.5) * c[11].zw / c[11].xy;
+  float2 uv = (float2(id) + 0.5) / c[11].xy;
   float4 p = float4(-d * float3(c[13].xy + uv * c[10].zw * c[13].zw, 1), 1);
   float3 clip = float3(dot(c[0], p), dot(c[1], p), dot(c[3], p));
   float2 motion = 0;
-  if (clip.z > 0) motion = (clip.xy / clip.z * float2(0.5, -0.5) + 0.5 + c[8].xy) * c[10].xy - uv;
+  if (clip.z > 0) motion = (clip.xy / clip.z * float2(0.5, -0.5) + 0.5 + c[8].xy) - uv;
   motionOut[id] = motion;
   depthOut[id] = saturate(-c[2].w / d);
 }
@@ -85,7 +84,7 @@ Texture2D<float4> upscaled : register(t2);
 Texture2D<uint4> flags : register(t15);
 SamplerState colorSampler : register(s1);
 void main(float4 position : SV_Position, float4 uv : TEXCOORD0, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) {
-  int3 pixel = int3(uv.xy * c[11].xy / c[11].zw, 0);
+  int3 pixel = int3(uv.xy * c[11].xy, 0);
   float3 rgb = upscaled.Load(pixel).rgb;
   o0 = float4(rgb, color.SampleLevel(colorSampler, uv.xy + c[8].xy, 0).a);
   o1 = float4(rgb, (flags.Load(pixel).x & 1) ? 1 : 0);
@@ -130,7 +129,6 @@ std::atomic<std::size_t> g_watchedSlots{0};
 // Render thread only.
 std::array<ComPtr<ID3D11Buffer>, kWatchedSlots> g_watchedRefs;
 std::size_t g_nextWatched = 0;  // the slot the next buffer not yet watched takes, round-robin
-std::size_t g_lastWatched = 0;  // the slot the TAA's buffer was last found in: looked at first
 bool g_evictionLogged = false;
 
 std::atomic<bool> g_applied{false};  // Apply has run: the settings below are the ini's
@@ -247,17 +245,19 @@ void CheckRenderScale(ngx::Size render) {
                contract::kRenderScale, render.width, render.height, scale.output.width, scale.output.height);
 }
 
-bool Fallback(std::string reason) {
+// The same reason frame after frame costs one compare: only this thread writes g_status, so it reads it without the lock.
+bool Fallback(std::string_view reason) {
+  if (reason == g_status) return false;
   g_active = false;
   if (!std::ranges::contains(g_logged, reason)) {
     spdlog::info("{}: {}", contract::kDlssFallback, reason);
-    g_logged.push_back(reason);
+    g_logged.emplace_back(reason);
   }
-  SetStatus(std::move(reason));
+  SetStatus(std::string(reason));
   return false;
 }
 
-std::unexpected<std::string> Reject(std::string reason) { return std::unexpected(std::move(reason)); }
+std::unexpected<std::string_view> Reject(std::string_view reason) { return std::unexpected(reason); }
 
 ID3D11Multithread* Multithread(ID3D11DeviceContext* context) {
   if (context != g_lock.context.Get()) {
@@ -267,17 +267,17 @@ ID3D11Multithread* Multithread(ID3D11DeviceContext* context) {
   return g_lock.multithread.Get();
 }
 
-// One event query at a time behind DLSS's work: once it completes, every DLSS frame up to it has finished on the GPU.
-// Logged at 1, 10, 100... frames, so a GPU hang shows how far DLSS got.
+// An event query behind DLSS's work at 1, 10, 100... frames: once it completes, every DLSS frame up to it has finished on
+// the GPU, so a GPU hang shows how far DLSS got. The frames in between issue nothing.
 void Heartbeat(ID3D11DeviceContext* context) {
   if (!g.heartbeat) return;
   if (g.beatFrames != 0) {
     if (context->GetData(g.heartbeat.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return;
-    if (g.beatFrames >= g.nextBeat) {
-      spdlog::info("{}: {} frames finished", contract::kDlssGpu, g.beatFrames);
-      g.nextBeat *= 10;
-    }
+    spdlog::info("{}: {} frames finished", contract::kDlssGpu, g.beatFrames);
+    g.beatFrames = 0;
+    g.nextBeat *= 10;
   }
+  if (g_evaluations < g.nextBeat) return;
   context->End(g.heartbeat.Get());
   g.beatFrames = g_evaluations;
 }
@@ -293,20 +293,15 @@ bool ReadGuarded(void* out, const void* from, std::size_t size) {
   }
 }
 
-// Where the game last mapped buffer; nullptr until it maps it again after the TAA is first seen reading it. The slot
-// it was found in last time is looked at first, then the slots in use (at most kWatchedSlots). A buffer not watched
-// yet takes the next slot in turn, the oldest buffer's once all are taken, so buffers the TAA has moved on from never
-// hold every slot.
+// Where the game last mapped buffer; nullptr until it maps it again after the TAA is first seen reading it. A buffer not
+// watched yet takes the next slot in turn, the oldest buffer's once all are taken, so buffers the TAA has moved on from
+// never hold every slot.
 const void* MappedAddress(ID3D11Buffer* buffer) {
   const ID3D11Resource* const resource = buffer;
-  if (const Watched& last = g_watched[g_lastWatched]; last.buffer.load(std::memory_order_acquire) == resource) {
-    return last.data.load(std::memory_order_acquire);
-  }
   const std::size_t used = g_watchedSlots.load(std::memory_order_relaxed);
   for (std::size_t i = 0; i < used; ++i) {
-    if (g_watched[i].buffer.load(std::memory_order_acquire) != resource) continue;
-    g_lastWatched = i;
-    return g_watched[i].data.load(std::memory_order_acquire);
+    const Watched& watched = g_watched[i];
+    if (watched.buffer.load(std::memory_order_acquire) == resource) return watched.data.load(std::memory_order_acquire);
   }
   const std::size_t i = g_nextWatched++ % kWatchedSlots;
   if (used == kWatchedSlots && !g_evictionLogged) {
@@ -318,7 +313,6 @@ const void* MappedAddress(ID3D11Buffer* buffer) {
   g_watched[i].buffer.store(buffer, std::memory_order_release);
   g_watchedRefs[i] = buffer;
   if (used < kWatchedSlots) g_watchedSlots.store(used + 1, std::memory_order_release);
-  g_lastWatched = i;
   return nullptr;
 }
 
@@ -331,7 +325,6 @@ void ForgetWatched() {
     g_watchedRefs[i].Reset();
   }
   g_nextWatched = 0;
-  g_lastWatched = 0;
 }
 
 D3D11_TEXTURE2D_DESC TextureDesc(ID3D11Resource* resource) {
@@ -452,7 +445,7 @@ struct TaaFrame {
 
 // The TAA pass's inputs, checked in this order; the first that fails is the frame's fallback reason. Descriptions come
 // from g.bound while the game binds the same objects; the constants are read and checked every frame.
-std::expected<TaaFrame, std::string> Inspect(ID3D11DeviceContext* context) {
+std::expected<TaaFrame, std::string_view> Inspect(ID3D11DeviceContext* context) {
   ComPtr<ID3D11ShaderResourceView> colorView;
   ComPtr<ID3D11RenderTargetView> targetView;
   ComPtr<ID3D11Buffer> constants;
@@ -519,8 +512,40 @@ std::expected<TaaFrame, std::string> Inspect(ID3D11DeviceContext* context) {
                   .jitterY = jitterY};
 }
 
-// The TAA pass, with the game's state as it set it up for its own shader.
-bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw) {
+// Fills g.depth and g.motion, and puts back the compute bindings it replaced.
+void DispatchInputs(ID3D11DeviceContext* context, const TaaFrame& frame) {
+  const auto bind = [context](ID3D11ComputeShader* shader, ID3D11ShaderResourceView* view, ID3D11UnorderedAccessView* depth,
+                              ID3D11UnorderedAccessView* motion, ID3D11Buffer* constants, UINT first, UINT count) {
+    constexpr UINT kKeepCounters[] = {~0u, ~0u};
+    ID3D11UnorderedAccessView* const outputs[] = {depth, motion};
+    context->CSSetUnorderedAccessViews(0, 2, outputs, kKeepCounters);
+    context->CSSetShaderResources(0, 1, &view);
+    // Plain first, for a buffer the game bound without a range: the count read back for one is unspecified, and the
+    // runtime drops a ranged call with an invalid count.
+    context->CSSetConstantBuffers(0, 1, &constants);
+    if (count != 0) g.context->CSSetConstantBuffers1(0, 1, &constants, &first, &count);
+    context->CSSetShader(shader, nullptr, 0);
+  };
+  ComPtr<ID3D11ComputeShader> shader;
+  ComPtr<ID3D11ShaderResourceView> view;
+  ComPtr<ID3D11UnorderedAccessView> depth;
+  ComPtr<ID3D11UnorderedAccessView> motion;
+  ComPtr<ID3D11Buffer> constants;
+  UINT first = 0;
+  UINT count = 0;
+  context->CSGetShader(&shader, nullptr, nullptr);
+  context->CSGetShaderResources(0, 1, &view);
+  context->CSGetUnorderedAccessViews(0, 1, &depth);
+  context->CSGetUnorderedAccessViews(1, 1, &motion);
+  g.context->CSGetConstantBuffers1(0, 1, &constants, &first, &count);
+  bind(g.inputs.Get(), g_viewZ.Get(), g.depthView.Get(), g.motionView.Get(), frame.constants, frame.firstConstant,
+       frame.constantCount);
+  context->Dispatch((frame.size.width + kGroupSize - 1) / kGroupSize, (frame.size.height + kGroupSize - 1) / kGroupSize, 1);
+  bind(shader.Get(), view.Get(), depth.Get(), motion.Get(), constants.Get(), first, count);
+}
+
+// The TAA pass, with the game's state as it set it up for its own shader, taa.
+bool Resolve(ID3D11DeviceContext* context, ID3D11PixelShader* taa, UINT start, DrawFn draw) {
   // The settings arrive with the first Present; a TAA pass drawn before that is the game's, with nothing to report.
   if (!g_applied.load(std::memory_order_acquire)) return false;
   if (!g_enabled.load(std::memory_order_relaxed)) {
@@ -529,7 +554,7 @@ bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw) {
   }
   const ContextLock lock(Multithread(context));
   if (!CreatePipeline(context)) return Fallback("DLSS 的着色器建不起来，见日志");
-  const std::expected<TaaFrame, std::string> checked = Inspect(context);
+  const std::expected<TaaFrame, std::string_view> checked = Inspect(context);
   if (!checked) return Fallback(checked.error());
   const TaaFrame& frame = *checked;
   if (const ngx::Status& status = ngx::GetStatus(); !status.available) {
@@ -541,48 +566,33 @@ bool Resolve(ID3D11DeviceContext* context, UINT start, DrawFn draw) {
 
   const unsigned skip = g_skip.load(std::memory_order_relaxed);
   const float sign = g_invertJitter.load(std::memory_order_relaxed) ? -1.0f : 1.0f;
-  // Each step puts back what it changed, so the game's TAA state is whole again for the next one and after the resolve.
-  // Our own passes know their bindings and save only those; NGX's are unknown, so the whole state is saved around it.
-  if ((skip & kSkipInputs) == 0) {
-    const ComputeBindingGuard saved(g.context.Get());
-    g.context->CSSetConstantBuffers1(0, 1, &frame.constants, &frame.firstConstant, &frame.constantCount);
-    ID3D11ShaderResourceView* const viewZ = g_viewZ.Get();
-    context->CSSetShaderResources(0, 1, &viewZ);
-    ID3D11UnorderedAccessView* const targets[] = {g.depthView.Get(), g.motionView.Get()};
-    context->CSSetUnorderedAccessViews(0, 2, targets, nullptr);
-    context->CSSetShader(g.inputs.Get(), nullptr, 0);
-    context->Dispatch((frame.size.width + kGroupSize - 1) / kGroupSize, (frame.size.height + kGroupSize - 1) / kGroupSize, 1);
+  // Our own passes put back the few bindings they replace. NGX needs no guard: on D3D11 it preserves the immediate
+  // context's state itself (DLSS Programming Guide, "Contexts and Command Lists").
+  if ((skip & kSkipInputs) == 0) DispatchInputs(context, frame);
+  if ((skip & kSkipNgx) == 0 &&
+      !ngx::Evaluate(context, {.color = frame.color,
+                               .depth = g.depth.Get(),
+                               .motion = g.motion.Get(),
+                               .output = g.output.Get(),
+                               .size = frame.size,
+                               .jitterX = sign * frame.jitterX,
+                               .jitterY = sign * frame.jitterY,
+                               .reset = resized || g_resolvedFrame + 1 != g_taaFrame,
+                               .preset = g_preset.load(std::memory_order_relaxed)})) {
+    return Fallback("DLSS 运行失败，见日志");
   }
-  bool evaluated = true;
-  if ((skip & kSkipNgx) == 0) {
-    StateGuard saved(g.context.Get());
-    evaluated = ngx::Evaluate(context, {.color = frame.color,
-                                        .depth = g.depth.Get(),
-                                        .motion = g.motion.Get(),
-                                        .output = g.output.Get(),
-                                        .size = frame.size,
-                                        .jitterX = sign * frame.jitterX,
-                                        .jitterY = sign * frame.jitterY,
-                                        .reset = resized || g_resolvedFrame + 1 != g_taaFrame,
-                                        .preset = g_preset.load(std::memory_order_relaxed)});
-    saved.Restore();  // once: the destructor leaves it at that
-  }
-  if (!evaluated) return Fallback("DLSS 运行失败，见日志");
   ++g_evaluations;
   Heartbeat(context);
-  if ((skip & kSkipResolve) != 0) {
-    g_resolvedFrame = g_taaFrame;
-    return false;
-  }
-
-  {
-    const PixelBindingGuard saved(context, kOutputSlot);
-    ID3D11ShaderResourceView* const output = g.outputView.Get();
-    context->PSSetShaderResources(kOutputSlot, 1, &output);
-    context->PSSetShader(g.resolve.Get(), nullptr, 0);
-    draw(context, 3, start);
-  }
   g_resolvedFrame = g_taaFrame;
+  if ((skip & kSkipResolve) != 0) return false;
+
+  ComPtr<ID3D11ShaderResourceView> replaced;
+  context->PSGetShaderResources(kOutputSlot, 1, &replaced);
+  context->PSSetShaderResources(kOutputSlot, 1, g.outputView.GetAddressOf());
+  context->PSSetShader(g.resolve.Get(), nullptr, 0);
+  draw(context, 3, start);
+  context->PSSetShader(taa, nullptr, 0);
+  context->PSSetShaderResources(kOutputSlot, 1, replaced.GetAddressOf());
   if (!g_active) {
     g_active = true;
     spdlog::info("{}: DLAA {}x{}, preset {}, jitter sign {}", contract::kDlssActive, frame.size.width, frame.size.height,
@@ -631,7 +641,7 @@ bool Draw(ID3D11DeviceContext* context, unsigned vertices, unsigned start, DrawF
     context->PSGetShaderResources(kViewZSlot, 1, &g_viewZ);
     return false;
   }
-  const bool resolved = Resolve(context, start, draw);
+  const bool resolved = Resolve(context, bound.Get(), start, draw);
   g_viewZ.Reset();
   return resolved;
 }
