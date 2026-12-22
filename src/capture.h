@@ -42,7 +42,8 @@ void SetDumpShaders(bool dump);
 // From the shader-creation hooks, any thread.
 void OnShaderCreated(Stage stage, const void* bytecode, std::size_t length, const void* shader);
 
-// From the draw hooks, any thread. Active() is all a hook costs while nothing is being captured.
+// From the draw hooks, any thread. Draw's hook is always in and asks Active() first; the others are in only while a
+// capture runs (hooks.cpp).
 inline bool Active() { return detail::active.load(std::memory_order_relaxed); }
 void Record(ID3D11DeviceContext* context, const Call& call);
 

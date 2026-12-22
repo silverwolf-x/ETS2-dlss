@@ -19,6 +19,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "capture.h"
 #include "contract.h"
@@ -95,6 +96,7 @@ Hooked<CopySubresourceRegionFn> g_copySubresourceRegion;
 Hooked<ExecuteCommandListFn> g_executeCommandList;
 
 std::mutex g_hookMutex;
+std::vector<void*> g_captureTargets;  // filled before Present is hooked, only read after
 std::once_flag g_firstPresent;
 thread_local int t_presentDepth = 0;
 
@@ -170,9 +172,11 @@ void* VtableEntry(void* object, unsigned slot) {
 }
 
 // Hooks target once. A second, different implementation of the same method is refused: it would
-// need its own trampoline, and sharing slot.original would call the wrong function.
+// need its own trampoline, and sharing slot.original would call the wrong function. With enable false the hook is made
+// but left out of the target's code (SetCaptureHooks).
 template <class Fn>
-bool Hook(Hooked<Fn>& slot, void* target, std::type_identity_t<Fn> detour, std::string_view name) {
+bool Hook(Hooked<Fn>& slot, void* target, std::type_identity_t<Fn> detour, std::string_view name,
+          bool enable = true) {
   const std::scoped_lock lock(g_hookMutex);
   if (slot.target == target) return true;
   if (slot.target != nullptr) {
@@ -180,14 +184,23 @@ bool Hook(Hooked<Fn>& slot, void* target, std::type_identity_t<Fn> detour, std::
     return false;
   }
   MH_STATUS status = MH_CreateHook(target, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(&slot.original));
-  if (status == MH_OK) status = MH_EnableHook(target);
+  if (status == MH_OK && enable) status = MH_EnableHook(target);
   if (status != MH_OK) {
     spdlog::error("hooking {} at {} failed: {}", name, target, MH_StatusToString(status));
     return false;
   }
   slot.target = target;
-  spdlog::info("{} {} at {}", contract::kHooked, name, target);
+  spdlog::info("{} {} at {}{}", contract::kHooked, name, target, enable ? "" : ", on while capturing");
   return true;
+}
+
+// The hooks only a capture needs are in the game's code just while one records, so its thousands of draws a frame do not
+// pass through us otherwise. Queued: the threads are suspended once for all of them.
+void SetCaptureHooks(bool on) {
+  for (void* const target : g_captureTargets) (on ? MH_QueueEnableHook : MH_QueueDisableHook)(target);
+  if (const MH_STATUS status = MH_ApplyQueued(); status != MH_OK) {
+    spdlog::error("capture hooks: {}", MH_StatusToString(status));
+  }
 }
 
 // Present may call Present1 internally (or the reverse); only the outermost call is a frame.
@@ -227,7 +240,10 @@ void FirstPresent(IDXGISwapChain* swapChain) {
 bool IsFrame(const PresentScope& scope, UINT flags) { return scope.outermost() && (flags & DXGI_PRESENT_TEST) == 0; }
 
 void BeforeFrame(IDXGISwapChain* swapChain) {
-  capture::BeforePresent();
+  if (capture::Active()) {
+    capture::BeforePresent();
+    SetCaptureHooks(false);
+  }
   std::call_once(g_firstPresent, FirstPresent, swapChain);
   // The output the game scales its scene to; GetDesc only copies the swapchain's description.
   if (DXGI_SWAP_CHAIN_DESC desc{}; SUCCEEDED(swapChain->GetDesc(&desc))) {
@@ -239,6 +255,7 @@ void BeforeFrame(IDXGISwapChain* swapChain) {
 // After the frame: the capture, and once, why the device went away (DXGI_ERROR_DEVICE_HUNG is a GPU timeout).
 void AfterFrame(IDXGISwapChain* swapChain, HRESULT hr) {
   capture::AfterPresent(swapChain);
+  if (capture::Active()) SetCaptureHooks(true);
   if (hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET) return;
   static std::atomic<bool> logged{false};
   if (logged.exchange(true)) return;
@@ -278,8 +295,8 @@ HRESULT STDMETHODCALLTYPE CreateShaderDetour(ID3D11Device* self, const void* byt
   return hr;
 }
 
-// The draw hooks look at the capture flag, and Draw lets DLSS take the TAA pass; the rest of the frame goes through
-// untouched.
+// Draw lets DLSS take the TAA pass, so its hook stays in; the other detours only record, and Record ignores a call that
+// arrives after the capture ended.
 constexpr UINT kFullscreenVertices = 6;  // a full-screen triangle, or a quad as a strip or a list
 constexpr char kDrawInstancedIndirect[] = "DrawInstancedIndirect";
 constexpr char kDrawIndexedInstancedIndirect[] = "DrawIndexedInstancedIndirect";
@@ -302,63 +319,51 @@ HRESULT STDMETHODCALLTYPE MapDetour(ID3D11DeviceContext* self, ID3D11Resource* r
 }
 
 void STDMETHODCALLTYPE DrawIndexedDetour(ID3D11DeviceContext* self, UINT indices, UINT start, INT base) {
-  if (capture::Active()) {
-    capture::Record(self, {.name = "DrawIndexed", .kind = capture::Kind::Draw, .args = {indices, start, base}, .argc = 3});
-  }
+  capture::Record(self, {.name = "DrawIndexed", .kind = capture::Kind::Draw, .args = {indices, start, base}, .argc = 3});
   g_drawIndexed.original(self, indices, start, base);
 }
 
 void STDMETHODCALLTYPE DrawInstancedDetour(ID3D11DeviceContext* self, UINT vertices, UINT instances, UINT start,
                                            UINT startInstance) {
-  if (capture::Active()) {
-    capture::Record(self, {.name = "DrawInstanced", .kind = capture::Kind::Draw,
-                           .args = {vertices, instances, start, startInstance}, .argc = 4,
-                           .fullscreen = vertices <= kFullscreenVertices && instances == 1});
-  }
+  capture::Record(self, {.name = "DrawInstanced", .kind = capture::Kind::Draw,
+                         .args = {vertices, instances, start, startInstance}, .argc = 4,
+                         .fullscreen = vertices <= kFullscreenVertices && instances == 1});
   g_drawInstanced.original(self, vertices, instances, start, startInstance);
 }
 
 void STDMETHODCALLTYPE DrawIndexedInstancedDetour(ID3D11DeviceContext* self, UINT indices, UINT instances, UINT start,
                                                   INT base, UINT startInstance) {
-  if (capture::Active()) {
-    capture::Record(self, {.name = "DrawIndexedInstanced", .kind = capture::Kind::Draw,
-                           .args = {indices, instances, start, base, startInstance}, .argc = 5});
-  }
+  capture::Record(self, {.name = "DrawIndexedInstanced", .kind = capture::Kind::Draw,
+                         .args = {indices, instances, start, base, startInstance}, .argc = 5});
   g_drawIndexedInstanced.original(self, indices, instances, start, base, startInstance);
 }
 
 template <Hooked<IndirectFn>& slot, const char* name, capture::Kind kind>
 void STDMETHODCALLTYPE IndirectDetour(ID3D11DeviceContext* self, ID3D11Buffer* arguments, UINT offset) {
-  if (capture::Active()) capture::Record(self, {.name = name, .kind = kind, .args = {offset}, .argc = 1});
+  capture::Record(self, {.name = name, .kind = kind, .args = {offset}, .argc = 1});
   slot.original(self, arguments, offset);
 }
 
 void STDMETHODCALLTYPE DispatchDetour(ID3D11DeviceContext* self, UINT x, UINT y, UINT z) {
-  if (capture::Active()) {
-    capture::Record(self, {.name = "Dispatch", .kind = capture::Kind::Dispatch, .args = {x, y, z}, .argc = 3});
-  }
+  capture::Record(self, {.name = "Dispatch", .kind = capture::Kind::Dispatch, .args = {x, y, z}, .argc = 3});
   g_dispatch.original(self, x, y, z);
 }
 
 void STDMETHODCALLTYPE CopyResourceDetour(ID3D11DeviceContext* self, ID3D11Resource* dst, ID3D11Resource* src) {
-  if (capture::Active()) {
-    capture::Record(self, {.name = "CopyResource", .kind = capture::Kind::Copy, .dst = dst, .src = src});
-  }
+  capture::Record(self, {.name = "CopyResource", .kind = capture::Kind::Copy, .dst = dst, .src = src});
   g_copyResource.original(self, dst, src);
 }
 
 void STDMETHODCALLTYPE CopySubresourceRegionDetour(ID3D11DeviceContext* self, ID3D11Resource* dst, UINT dstSubresource,
                                                    UINT x, UINT y, UINT z, ID3D11Resource* src, UINT srcSubresource,
                                                    const D3D11_BOX* box) {
-  if (capture::Active()) {
-    capture::Record(self, {.name = "CopySubresourceRegion", .kind = capture::Kind::Copy,
-                           .args = {dstSubresource, x, y, z, srcSubresource}, .argc = 5, .dst = dst, .src = src});
-  }
+  capture::Record(self, {.name = "CopySubresourceRegion", .kind = capture::Kind::Copy,
+                         .args = {dstSubresource, x, y, z, srcSubresource}, .argc = 5, .dst = dst, .src = src});
   g_copySubresourceRegion.original(self, dst, dstSubresource, x, y, z, src, srcSubresource, box);
 }
 
 void STDMETHODCALLTYPE ExecuteCommandListDetour(ID3D11DeviceContext* self, ID3D11CommandList* list, BOOL restore) {
-  if (capture::Active()) capture::Record(self, {.name = "ExecuteCommandList", .kind = capture::Kind::Execute});
+  capture::Record(self, {.name = "ExecuteCommandList", .kind = capture::Kind::Execute});
   g_executeCommandList.original(self, list, restore);
 }
 
@@ -487,28 +492,28 @@ void HookDevice(ID3D11Device* device) {
   void* const immediate = context.Get();
   Hook(g_draw, VtableEntry(immediate, kSlotD3DContextDraw), &DrawDetour, "ID3D11DeviceContext::Draw");
   Hook(g_map, VtableEntry(immediate, kSlotD3DContextMap), &MapDetour, "ID3D11DeviceContext::Map");
-  Hook(g_drawIndexed, VtableEntry(immediate, kSlotD3DContextDrawIndexed), &DrawIndexedDetour,
-       "ID3D11DeviceContext::DrawIndexed");
-  Hook(g_drawInstanced, VtableEntry(immediate, kSlotD3DContextDrawInstanced), &DrawInstancedDetour,
-       "ID3D11DeviceContext::DrawInstanced");
-  Hook(g_drawIndexedInstanced, VtableEntry(immediate, kSlotD3DContextDrawIndexedInstanced), &DrawIndexedInstancedDetour,
-       "ID3D11DeviceContext::DrawIndexedInstanced");
-  Hook(g_drawInstancedIndirect, VtableEntry(immediate, kSlotD3DContextDrawInstancedIndirect),
-       &IndirectDetour<g_drawInstancedIndirect, kDrawInstancedIndirect, capture::Kind::Draw>,
-       "ID3D11DeviceContext::DrawInstancedIndirect");
-  Hook(g_drawIndexedInstancedIndirect, VtableEntry(immediate, kSlotD3DContextDrawIndexedInstancedIndirect),
-       &IndirectDetour<g_drawIndexedInstancedIndirect, kDrawIndexedInstancedIndirect, capture::Kind::Draw>,
-       "ID3D11DeviceContext::DrawIndexedInstancedIndirect");
-  Hook(g_dispatch, VtableEntry(immediate, kSlotD3DContextDispatch), &DispatchDetour, "ID3D11DeviceContext::Dispatch");
-  Hook(g_dispatchIndirect, VtableEntry(immediate, kSlotD3DContextDispatchIndirect),
-       &IndirectDetour<g_dispatchIndirect, kDispatchIndirect, capture::Kind::Dispatch>,
-       "ID3D11DeviceContext::DispatchIndirect");
-  Hook(g_copyResource, VtableEntry(immediate, kSlotD3DContextCopyResource), &CopyResourceDetour,
-       "ID3D11DeviceContext::CopyResource");
-  Hook(g_copySubresourceRegion, VtableEntry(immediate, kSlotD3DContextCopySubresourceRegion), &CopySubresourceRegionDetour,
-       "ID3D11DeviceContext::CopySubresourceRegion");
-  Hook(g_executeCommandList, VtableEntry(immediate, kSlotD3DContextExecuteCommandList), &ExecuteCommandListDetour,
-       "ID3D11DeviceContext::ExecuteCommandList");
+  const auto hookForCapture = [immediate](auto& slot, unsigned index, auto detour, std::string_view name) {
+    if (Hook(slot, VtableEntry(immediate, index), detour, name, false)) g_captureTargets.push_back(slot.target);
+  };
+  hookForCapture(g_drawIndexed, kSlotD3DContextDrawIndexed, &DrawIndexedDetour, "ID3D11DeviceContext::DrawIndexed");
+  hookForCapture(g_drawInstanced, kSlotD3DContextDrawInstanced, &DrawInstancedDetour, "ID3D11DeviceContext::DrawInstanced");
+  hookForCapture(g_drawIndexedInstanced, kSlotD3DContextDrawIndexedInstanced, &DrawIndexedInstancedDetour,
+                 "ID3D11DeviceContext::DrawIndexedInstanced");
+  hookForCapture(g_drawInstancedIndirect, kSlotD3DContextDrawInstancedIndirect,
+                 &IndirectDetour<g_drawInstancedIndirect, kDrawInstancedIndirect, capture::Kind::Draw>,
+                 "ID3D11DeviceContext::DrawInstancedIndirect");
+  hookForCapture(g_drawIndexedInstancedIndirect, kSlotD3DContextDrawIndexedInstancedIndirect,
+                 &IndirectDetour<g_drawIndexedInstancedIndirect, kDrawIndexedInstancedIndirect, capture::Kind::Draw>,
+                 "ID3D11DeviceContext::DrawIndexedInstancedIndirect");
+  hookForCapture(g_dispatch, kSlotD3DContextDispatch, &DispatchDetour, "ID3D11DeviceContext::Dispatch");
+  hookForCapture(g_dispatchIndirect, kSlotD3DContextDispatchIndirect,
+                 &IndirectDetour<g_dispatchIndirect, kDispatchIndirect, capture::Kind::Dispatch>,
+                 "ID3D11DeviceContext::DispatchIndirect");
+  hookForCapture(g_copyResource, kSlotD3DContextCopyResource, &CopyResourceDetour, "ID3D11DeviceContext::CopyResource");
+  hookForCapture(g_copySubresourceRegion, kSlotD3DContextCopySubresourceRegion, &CopySubresourceRegionDetour,
+                 "ID3D11DeviceContext::CopySubresourceRegion");
+  hookForCapture(g_executeCommandList, kSlotD3DContextExecuteCommandList, &ExecuteCommandListDetour,
+                 "ID3D11DeviceContext::ExecuteCommandList");
 }
 
 void HookGraphics() {

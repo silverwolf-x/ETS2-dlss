@@ -23,7 +23,8 @@ dinput8.dll（本项目，放在游戏目录）
  ├─ 线程：建一个 8×8 的 WARP 探针设备和交换链 → 取虚表 → MinHook 挂：
  │         IDXGISwapChain::Present / Present1
  │         ID3D11Device::Create{Vertex,Pixel,Compute}Shader（记下每个着色器的 DXBC 指纹）
- │         ID3D11DeviceContext 的 Draw* / Dispatch* / Copy* / ExecuteCommandList（只在抓帧时记录）
+ │         ID3D11DeviceContext::Draw（认 TAA pass）
+ │         其余 Draw* / Dispatch* / Copy* / ExecuteCommandList（只在抓帧那一帧启用）
  │         ID3D11DeviceContext::Map（只记 TAA 常量缓冲最后映射到的地址）
  │         所有 D3D11 设备、立即上下文、DXGI 交换链各自共用一份实现，
  │         所以游戏的对象不管早于还是晚于我们创建都能接管
@@ -60,7 +61,8 @@ dinput8.dll（本项目，放在游戏目录）
 6. **分析渲染流程不靠 RenderDoc，抓帧做进 DLL 里。** 接管 TAA 时，DLL 每次启动都得自己认出 TAA 着色器，
    这一步本来就要在运行时完成，RenderDoc 只是开发时的捷径。所以识别和分析用的是同一套钩子：
    - 着色器的指纹直接取 DXBC 头里自带的 128 位校验和（前 64 位），不额外计算哈希；
-   - 平时 draw 钩子只读一个原子标志，每帧几千个 draw 合计约几微秒；
+   - 常驻的 draw 钩子只有 `Draw`。其余 10 个只在抓帧那一帧启用，平时不在游戏的调用路径上
+     （抓到的一帧里有 5,971 次 `DrawIndexed` / `DrawIndexedInstanced`）；
    - 反汇编用系统自带的 `d3dcompiler_47.dll`（菜单本来就延迟加载它），不新增依赖。
 5. **不造轮子，依赖一律用最新：**
 
